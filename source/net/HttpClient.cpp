@@ -25,12 +25,18 @@ struct WriteContext
 {
     std::string* body;
     size_t limit;
+    bool samplePrefix = false;
     bool exceeded = false;
 };
 size_t writeResponse(char* data, size_t size, size_t count, void* userData)
 {
     const size_t bytes = size * count;
     auto* output = static_cast<WriteContext*>(userData);
+    if(output->samplePrefix && output->limit && bytes>=output->limit-output->body->size()){
+        output->body->append(data,output->limit-output->body->size());
+        output->exceeded=true;
+        return 0;
+    }
     if (output->limit && (output->body->size() > output->limit ||
         bytes > output->limit - output->body->size()))
     {
@@ -79,7 +85,9 @@ HttpResponse HttpClient::get(const HttpRequest& request) const
     const size_t scheme=request.url.find("://");
     const size_t end=scheme==std::string::npos?std::string::npos:request.url.find_first_of("/?#",scheme+3);
     const std::string origin=request.url.substr(0,end);
-    CURL* curl = acquire(origin);
+    // A route change must not reuse a handle retaining sockets to the old tunnel.
+    const auto poolKey=origin+"\n"+request.proxyUrl;
+    CURL* curl = acquire(poolKey);
     if (curl == nullptr)
     {
         response.error = "curl_easy_init failed";
@@ -112,7 +120,7 @@ HttpResponse HttpClient::get(const HttpRequest& request) const
         // handshakes. TLS 1.2 is supported by the services OKSwitch uses and
         // avoids that emulator crash path.
         curl_easy_setopt(curl,CURLOPT_SSLVERSION,
-            (long)(CURL_SSLVERSION_TLSv1_2|CURL_SSLVERSION_MAX_TLSv1_2));
+            static_cast<long>(CURL_SSLVERSION_TLSv1_2)|static_cast<long>(CURL_SSLVERSION_MAX_TLSv1_2));
     }
     curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
     curl_easy_setopt(curl, CURLOPT_DNS_CACHE_TIMEOUT, 300L);
@@ -136,11 +144,11 @@ HttpResponse HttpClient::get(const HttpRequest& request) const
             static_cast<long>(request.body.size()));
     }
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, request.followRedirects ? 1L : 0L);
-    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, request.samplePrefix?"identity":"");
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, request.connectTimeoutSeconds);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, request.timeoutSeconds);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "OKSwitch/0.1");
-    WriteContext writeContext{&response.body,request.maxResponseBytes};
+    WriteContext writeContext{&response.body,request.maxResponseBytes,request.samplePrefix};
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeResponse);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &writeContext);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, responseHeader);
@@ -152,7 +160,8 @@ HttpResponse HttpClient::get(const HttpRequest& request) const
 
     const CURLcode result = curl_easy_perform(curl);
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response.statusCode);
-    if (result == CURLE_OK)
+    const bool sampled=request.samplePrefix&&writeContext.exceeded&&result==CURLE_WRITE_ERROR;
+    if (result == CURLE_OK || sampled)
     {
         char* effectiveUrl = nullptr;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response.statusCode);
@@ -185,6 +194,8 @@ HttpResponse HttpClient::get(const HttpRequest& request) const
     curl_easy_getinfo(curl,CURLINFO_APPCONNECT_TIME,&tls);
     curl_easy_getinfo(curl,CURLINFO_STARTTRANSFER_TIME,&first);
     curl_easy_getinfo(curl,CURLINFO_TOTAL_TIME,&total);
+    response.firstByteMs=static_cast<Uint32>(first*1000.0+0.5);
+    response.elapsedMs=static_cast<Uint32>(total*1000.0+0.5);
     curl_easy_getinfo(curl,CURLINFO_NUM_CONNECTS,&connections);
     // Log only origin: query strings can contain API keys or share tokens.
     SDL_Log("HTTP %s status=%ld curl=%d dns=%.3f tcp=%.3f tls=%.3f first=%.3f total=%.3f new=%ld",
@@ -198,7 +209,8 @@ HttpResponse HttpClient::get(const HttpRequest& request) const
         response.error=detail;
     }
     // Clear options referring to local objects before releasing their storage.
-    release(origin,curl);
+    if(request.closeConnection)curl_easy_cleanup(curl);
+    else release(poolKey,curl);
     curl_slist_free_all(headers);
     return response;
 }

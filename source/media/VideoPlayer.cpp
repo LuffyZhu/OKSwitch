@@ -33,6 +33,38 @@ namespace okswitch::media
 {
 namespace
 {
+class ProgressWriter {
+public:
+    explicit ProgressWriter(const PlaybackOptions& options) : options_(options) {}
+    ~ProgressWriter() { if(thread_) SDL_WaitThread(thread_,nullptr); }
+    void presented(const PlaybackResult& current, int intro, int outro, int volume) {
+        if(!options_.onProgress) return;
+        const auto now = SDL_GetTicks64();
+        if(!next_) next_ = now + 45000;
+        if(now < next_ || current.positionSeconds <= 0 || !done_.load()) return;
+        if(thread_) SDL_WaitThread(thread_,nullptr);
+        snapshot_ = current;
+        snapshot_.introSkipSeconds = intro;
+        snapshot_.outroSkipSeconds = outro;
+        snapshot_.volumePercent = volume;
+        done_.store(false);
+        thread_ = SDL_CreateThread([](void* context) -> int {
+            auto& self = *static_cast<ProgressWriter*>(context);
+            self.options_.onProgress(self.snapshot_);
+            self.done_.store(true);
+            return 0;
+        },"progress",this);
+        if(!thread_) done_.store(true);
+        next_ = now + (thread_ ? 45000 : 5000);
+    }
+private:
+    const PlaybackOptions& options_;
+    PlaybackResult snapshot_;
+    std::atomic<bool> done_{true};
+    SDL_Thread* thread_ = nullptr;
+    Uint64 next_ = 0;
+};
+
 struct LiveDeinterlacer {
     AVFilterGraph* graph=nullptr;
     AVFilterContext* input=nullptr;
@@ -323,10 +355,21 @@ PlaybackResult VideoPlayer::play(
         if (audioIo) { av_freep(&audioIo->buffer); avio_context_free(&audioIo); }
         if (io) { av_freep(&io->buffer); avio_context_free(&io); }
     };
+    auto classifyFailure = [&]() {
+        if(cancelled || result.error.empty())return;
+        const bool denied=input.failedHttpStatus()==403
+            || (separateAudioInput && separateAudioInput->failedHttpStatus()==403);
+        if(denied){
+            result.failure=PlaybackFailure::Forbidden;
+            if(result.error.find("HTTP 403")==std::string::npos)result.error+=" · HTTP 403";
+        }else if(timedOut || !input.error.empty() || (separateAudioInput && !separateAudioInput->error.empty()))
+            result.failure=PlaybackFailure::Connection;
+    };
     auto fail = [&](const std::string& message) {
         result.error = cancelled ? "已取消加载" : timedOut
             ? "加载超时：" + stage + " · " + input.stats() : message;
         cleanup();
+        classifyFailure();
         return result;
     };
 
@@ -442,9 +485,19 @@ PlaybackResult VideoPlayer::play(
     Uint64 lastPrepareProgress = loadingStarted;
     uint64_t lastPrepareBytes = input.downloadedBytes()
         + (separateAudioInput ? separateAudioInput->downloadedBytes() : 0);
+    bool audioFailedFirst=false;
     while (!prepare.done.load(std::memory_order_acquire)
         || (audioThread && !audioPrepare.done.load(std::memory_order_acquire)))
     {
+        // The result of either probe is required for a split stream. In
+        // particular, don't wait for a slow video CDN after an audio 403.
+        const bool audioFailed=audioThread&&audioPrepare.done.load(std::memory_order_acquire)
+            &&audioPrepare.rc<0;
+        const bool videoFailed=prepare.done.load(std::memory_order_acquire)&&prepare.rc<0;
+        if((audioFailed||videoFailed)&&!prepareCancelled.load()){
+            audioFailedFirst=audioFailed&&!videoFailed;
+            prepareCancelled.store(true);
+        }
         if (!appletMainLoop()) cancelled = true;
         padUpdate(&loadingPad);
         const u64 loadingKeys=padGetButtonsDown(&loadingPad);
@@ -490,6 +543,9 @@ PlaybackResult VideoPlayer::play(
         ? "分析音视频轨道" : "读取视频文件头";
     const int rcPrepare = prepare.rc;
     if (cancelled || timedOut) return fail("已取消加载");
+    if (audioFailedFirst || (separateAudioInput && audioPrepare.rc < 0 && rcPrepare>=0))
+        return fail("无法读取独立音轨："+(separateAudioInput->error.empty()
+            ?ffmpegError(audioPrepare.rc):separateAudioInput->error));
     if (rcPrepare < 0)
     {
         if (stage == "读取视频文件头")
@@ -497,8 +553,6 @@ PlaybackResult VideoPlayer::play(
                 + (directNetworkInput || input.error.empty() ? ffmpegError(rcPrepare) : input.error));
         return fail("无法读取媒体信息：" + ffmpegError(rcPrepare));
     }
-    if (separateAudioInput && audioPrepare.rc < 0)
-        return fail("无法读取独立音轨：" + ffmpegError(audioPrepare.rc));
     int rc = 0;
 
     if (input.isSegmented())
@@ -600,14 +654,14 @@ PlaybackResult VideoPlayer::play(
     }
 
     controlPoll.active.store(true, std::memory_order_relaxed);
-    controlThread = SDL_CreateThread([](void* opaque) -> int {
+    controlThread = SDL_CreateThread(([](void* opaque) -> int {
         auto& state = *static_cast<ControlPollState*>(opaque);
         while (state.active.load(std::memory_order_relaxed))
         {
             if(state.settingsOpen.load(std::memory_order_relaxed)){SDL_Delay(8);continue;}
             padUpdate(&state.pad);
             u64 down = padGetButtonsDown(&state.pad);
-        u64 seekPresses = down & (HidNpadButton_Left | HidNpadButton_Right);
+            u64 seekPresses = down & (HidNpadButton_Left | HidNpadButton_Right);
             const u64 heldButtons=padGetButtons(&state.pad);
             int nextButton=0;
             if(heldButtons&HidNpadButton_Right)nextButton=1;
@@ -668,7 +722,7 @@ PlaybackResult VideoPlayer::play(
             SDL_Delay(8);
         }
         return 0;
-    }, "okswitch-controls", &controlPoll);
+    }), "okswitch-controls", &controlPoll);
     if (controlThread == nullptr)
     {
         controlPoll.active.store(false, std::memory_order_relaxed);
@@ -973,7 +1027,11 @@ PlaybackResult VideoPlayer::play(
     firstPacket.format = format;
     firstPacket.packet = packet;
     firstPacket.videoStream = videoStream;
-    firstPacket.seekToStart = !directNetworkInput;
+    // A Googlevideo MP4 demuxer already points at the first sample. Seeking
+    // here can discard a buffered packet or trigger an avoidable range request.
+    const bool indexedMp4=input.streamingRange() && format->iformat && format->iformat->name
+        && std::string(format->iformat->name).find("mp4")!=std::string::npos;
+    firstPacket.seekToStart = !directNetworkInput && !indexedMp4;
     SDL_Thread* packetThread = SDL_CreateThread([](void* opaque) -> int {
         auto& state = *static_cast<FirstPacketState*>(opaque);
         const AVStream* video = state.format->streams[state.videoStream];
@@ -1065,6 +1123,7 @@ PlaybackResult VideoPlayer::play(
     unsigned audioPacketsSinceVideo = 0;
     bool frameVisible = false;
     double discardBeforeSeconds = -1;
+    double discardAudioBefore = -1;
     SDL_Rect lastDestination{};
     auto renderPlayer = [&]() {
         int outputWidth = 1280, outputHeight = 720;
@@ -1227,12 +1286,15 @@ PlaybackResult VideoPlayer::play(
     }
     else{
         input.enableNonBlocking();
-        if(separateAudioInput)separateAudioInput->enableNonBlocking();
+        if(separateAudioInput && !separateAudioInput->streamingRange())
+            separateAudioInput->enableNonBlocking();
     }
+    ProgressWriter checkpoints(options);
+    double lastPresentedSeconds=0;
     playbackReady = true;
     controlPoll.playbackReady.store(true, std::memory_order_relaxed);
-    bool initialResumeSeek=options.resumeSeconds>1;
-    if(options.resumeSeconds>1)seekDeltaSeconds=options.resumeSeconds;
+    bool initialResumeSeek=options.resumeSeconds>(input.streamingRange()?0.01:1.0);
+    if(initialResumeSeek)seekDeltaSeconds=options.resumeSeconds;
     else if (introSkipSeconds > 0)seekDeltaSeconds = introSkipSeconds;
 
     auto seekReady=[&](){return std::abs(seekDeltaSeconds)>0.01
@@ -1240,6 +1302,12 @@ PlaybackResult VideoPlayer::play(
 
     while (running)
     {
+        // If the button was observed between reads, no AVIO call consumed its
+        // interrupt. A subsequent seek must start with a clean interrupt flag.
+        if(running && networkCancelled.exchange(false,std::memory_order_relaxed)){
+            if(io){io->error=0;io->eof_reached=0;}
+            if(audioIo){audioIo->error=0;audioIo->eof_reached=0;}
+        }
         controls();
         if (running && directNetworkInput && seekReady())
         {
@@ -1269,15 +1337,16 @@ PlaybackResult VideoPlayer::play(
             }
             else
             {
+                const auto targetUs=static_cast<std::int64_t>(target*AV_TIME_BASE);
+                // Prefer a preceding keyframe for indexed YouTube video, then
+                // decode up to the saved timestamp even if the next keyframe is closer.
                 seekResult = avformat_seek_file(format, -1,
-                    std::numeric_limits<std::int64_t>::min(),
-                    static_cast<std::int64_t>(target * AV_TIME_BASE),
-                    std::numeric_limits<std::int64_t>::max(), 0);
+                    std::numeric_limits<std::int64_t>::min(),targetUs,
+                    indexedMp4?targetUs:std::numeric_limits<std::int64_t>::max(),0);
                 if(seekResult>=0&&audioFormat){
                     seekResult=avformat_seek_file(audioFormat,-1,
                         std::numeric_limits<std::int64_t>::min(),
-                        static_cast<std::int64_t>(target*AV_TIME_BASE),
-                        std::numeric_limits<std::int64_t>::max(),0);
+                        targetUs,targetUs,0);
                 }
             }
             if (seekResult >= 0)
@@ -1290,11 +1359,14 @@ PlaybackResult VideoPlayer::play(
                 if (audioCodec != nullptr) avcodec_flush_buffers(audioCodec);
                 if (audioDevice != 0) SDL_ClearQueuedAudio(audioDevice);
                 result.positionSeconds = target;
-                firstVideoTime = target;
+                // Network/decoder warm-up after seeking is not playback time.
+                // Start the clock on the first usable frame instead.
+                firstVideoTime = std::numeric_limits<double>::quiet_NaN();
                 syntheticVideoTime = target;
                 lastRawVideoTime = std::numeric_limits<double>::quiet_NaN();
                 videoTimestampOffset = 0;
                 discardBeforeSeconds = input.isSegmented() ? -1 : target;
+                discardAudioBefore=discardBeforeSeconds;
                 wallStart = SDL_GetTicks64();
                 hasPendingPacket = false;
                 separateAudioEnded=false;audioPacketsSinceVideo=0;
@@ -1338,7 +1410,7 @@ PlaybackResult VideoPlayer::play(
                 if(rc>=0){
                     if(packet->stream_index==audioStream){packetFromSeparateAudio=true;++audioPacketsSinceVideo;}
                     else{av_packet_unref(packet);continue;}
-                }else if(rc==AVERROR_EOF)separateAudioEnded=true;
+                }else if(rc==AVERROR_EOF && separateAudioInput->error.empty())separateAudioEnded=true;
                 else if(rc==AVERROR(EAGAIN)){
                     if(audioIo){audioIo->error=0;audioIo->eof_reached=0;}
                 }else if (!networkCancelled.load(std::memory_order_relaxed)) {
@@ -1370,7 +1442,7 @@ PlaybackResult VideoPlayer::play(
                 if (!running) break;
                 continue;
             }
-            reachedEnd = rc == AVERROR_EOF;
+            reachedEnd = rc == AVERROR_EOF && (!input.streamingRange() || input.error.empty());
             if (!reachedEnd) result.error = "读取视频失败：" + ffmpegError(rc)
                 + (input.error.empty()?std::string():" · "+input.error);
             break;
@@ -1392,17 +1464,14 @@ PlaybackResult VideoPlayer::play(
             if (codec == audioCodec)
             {
                 if(waitingForVideo){av_frame_unref(decoded);continue;}
-                if (discardBeforeSeconds >= 0
-                    && decoded->best_effort_timestamp != AV_NOPTS_VALUE)
-                {
-                    const double audioTime = decoded->best_effort_timestamp
-                        * av_q2d(audioContainer->streams[audioStream]->time_base);
-                    if (audioTime + 0.01 < discardBeforeSeconds)
-                    {
-                        av_frame_unref(decoded);
-                        continue;
-                    }
+                const double audioTime=decoded->best_effort_timestamp!=AV_NOPTS_VALUE
+                    ? decoded->best_effort_timestamp*av_q2d(audioContainer->streams[audioStream]->time_base)
+                    : std::numeric_limits<double>::quiet_NaN();
+                if(discardAudioBefore>=0 && std::isfinite(audioTime) && audioTime+0.01<discardAudioBefore){
+                    av_frame_unref(decoded);
+                    continue;
                 }
+                discardAudioBefore=-1;
                 if (audioDevice != 0 && resampler != nullptr)
                 {
                     const int inputRate = audioCodec->sample_rate > 0
@@ -1428,7 +1497,9 @@ PlaybackResult VideoPlayer::play(
                                 samples16[i] = static_cast<std::int16_t>(
                                     static_cast<int>(samples16[i]) * volumePercent / 100);
                         }
-                        SDL_QueueAudio(audioDevice, audio.data(), audio.size());
+                        if(SDL_QueueAudio(audioDevice,audio.data(),audio.size())==0
+                            && result.firstAudioSeconds<0 && std::isfinite(audioTime))
+                            result.firstAudioSeconds=std::max(0.0,audioTime);
                     }
                     while (running && bytesPerSecond > 0
                         && SDL_GetQueuedAudioSize(audioDevice)
@@ -1601,12 +1672,12 @@ PlaybackResult VideoPlayer::play(
                 break;
             }
             const double target = std::max(0.0, videoTime - firstVideoTime) * 1000.0;
-            while (running && target
-                > static_cast<double>(SDL_GetTicks64() - wallStart) + 2.0)
+            while (running)
             {
+                const double remaining=target-static_cast<double>(SDL_GetTicks64()-wallStart);
+                if(remaining<=2.0)break;
                 controls();
-                SDL_Delay(static_cast<Uint32>(std::min(10.0,
-                    target - static_cast<double>(SDL_GetTicks64() - wallStart))));
+                if(running)SDL_Delay(static_cast<Uint32>(std::min(10.0,remaining)));
             }
             if (!running) break;
 
@@ -1617,6 +1688,12 @@ PlaybackResult VideoPlayer::play(
             frameVisible = true;
             if(waitingForVideo){waitingForVideo=false;if(audioDevice!=0)SDL_ClearQueuedAudio(audioDevice);firstVideoTime=videoTime;wallStart=SDL_GetTicks64();pauseAudio();}
             renderPlayer();
+            if(!result.presented && separateAudioInput && separateAudioInput->streamingRange())
+                separateAudioInput->enableNonBlocking(true);
+            if(!result.presented)result.firstFrameSeconds=result.positionSeconds;
+            result.presented = true;
+            lastPresentedSeconds=result.positionSeconds;
+            checkpoints.presented(result,introSkipSeconds,outroSkipSeconds,volumePercent);
             av_frame_unref(software);
             av_frame_unref(decoded);
         }
@@ -1639,10 +1716,12 @@ PlaybackResult VideoPlayer::play(
     }
 
     result.completed = reachedEnd;
+    if(result.presented && !reachedEnd)result.positionSeconds=lastPresentedSeconds;
     result.introSkipSeconds=introSkipSeconds;
     result.outroSkipSeconds=outroSkipSeconds;
     result.volumePercent=volumePercent;
     cleanup();
+    classifyFailure();
     return result;
 }
 }

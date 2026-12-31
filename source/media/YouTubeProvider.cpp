@@ -6,17 +6,18 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
-#include <sys/stat.h>
+#include <functional>
+#include "okswitch/config/JsonStore.hpp"
 
 namespace okswitch::media {
 namespace {
-constexpr const char* configPath="sdmc:/switch/OKSwitch/youtube-oauth.json";
-constexpr const char* sessionPath="sdmc:/switch/OKSwitch/youtube-session.json";
-constexpr const char* tvSessionPath="sdmc:/switch/OKSwitch/youtube-tv-session.json";
-constexpr const char* cookiePath="sdmc:/switch/OKSwitch/youtube-cookie.txt";
-constexpr const char* profilePath="sdmc:/switch/OKSwitch/youtube-profile-url.txt";
+const auto configPath=config::dataPath("youtube-oauth.json");
+const auto sessionPath=config::dataPath("youtube-session.json");
+const auto tvSessionPath=config::dataPath("youtube-tv-session.json");
+const auto cookiePath=config::dataPath("youtube-cookie.txt");
+const auto profilePath=config::dataPath("youtube-profile-url.txt");
 std::string readProfileUrl(){
-    FILE* file=std::fopen(profilePath,"rb");if(!file)return {};
+    FILE* file=std::fopen(profilePath.c_str(),"rb");if(!file)return {};
     char data[2049]{};const size_t count=std::fread(data,1,sizeof(data)-1,file);
     const bool complete=std::feof(file)!=0;std::fclose(file);
     std::string value(data,count);
@@ -26,12 +27,12 @@ std::string readProfileUrl(){
 }
 void saveProfileUrl(const std::string& url){
     if(url.size()>2048||url.rfind("https://",0)!=0)return;
-    FILE* file=std::fopen(profilePath,"wb");if(!file)return;
+    FILE* file=std::fopen(profilePath.c_str(),"wb");if(!file)return;
     const bool written=std::fwrite(url.data(),1,url.size(),file)==url.size();
-    if(std::fclose(file)!=0||!written)std::remove(profilePath);
+    if(std::fclose(file)!=0||!written)std::remove(profilePath.c_str());
 }
 std::string readCookie(){
-    FILE* file=std::fopen(cookiePath,"rb");if(!file)return {};
+    FILE* file=std::fopen(cookiePath.c_str(),"rb");if(!file)return {};
     char data[32769]{};const size_t count=std::fread(data,1,sizeof(data)-1,file);std::fclose(file);
     if(count>=sizeof(data)-1)return {};
     std::string value(data,count);
@@ -54,17 +55,19 @@ std::string textValue(json_t* value){
     if(json_is_array(runs))for(size_t i=0;i<json_array_size(runs);++i)result+=field(json_array_get(runs,i),"text");
     return result;
 }
-std::string thumbnail(json_t* value){
-    auto* list=json_object_get(value,"thumbnails");if(!json_is_array(list)||!json_array_size(list))return {};
+std::string thumbnail(json_t* value,int targetWidth=320){
+    auto* list=json_is_array(value)?value:json_object_get(value,"thumbnails");if(!json_is_array(list)||!json_array_size(list))return {};
     std::string chosen,fallback;int chosenWidth=INT_MAX,fallbackWidth=0;
     for(size_t i=0;i<json_array_size(list);++i){
         auto* image=json_array_get(list,i);const auto url=field(image,"url");
         const int width=(int)json_integer_value(json_object_get(image,"width"));
         if(url.empty())continue;
         if(fallback.empty()||width>fallbackWidth){fallback=url;fallbackWidth=width;}
-        if(width>=320&&width<chosenWidth){chosen=url;chosenWidth=width;}
+        if(width>=targetWidth&&width<chosenWidth){chosen=url;chosenWidth=width;}
     }
-    return chosen.empty()?fallback:chosen;
+    auto url=chosen.empty()?fallback:chosen;
+    if(url.rfind("//",0)==0)url="https:"+url;
+    return url;
 }
 std::string compactVideoThumbnail(const std::string& id,const std::string& original){
     if(id.size()!=11||(!original.empty()&&original.find("ytimg.com")==std::string::npos))
@@ -221,44 +224,27 @@ std::string youtubeRedirect(const std::string& location){
          location[std::char_traits<char>::length(origin)]=='?'))return location;
     return {};
 }
+bool storeSession(const std::string& path,json_t* root){
+    const bool saved=config::saveJson(path,root,config::BackupMode::None);
+    json_decref(root);
+    return saved;
+}
 bool saveSession(const std::string& refresh,bool browseScopeDenied=false){
-    if(mkdir("sdmc:/switch",0777)!=0&&errno!=EEXIST)return false;
-    if(mkdir("sdmc:/switch/OKSwitch",0777)!=0&&errno!=EEXIST)return false;
-    auto* root=json_pack("{s:s,s:b}","refresh_token",refresh.c_str(),
-        "tv_browse_scope_denied",browseScopeDenied);
-    const std::string temporary=std::string(sessionPath)+".tmp";
-    const bool ok=root&&json_dump_file(root,temporary.c_str(),JSON_INDENT(2))==0;
-    if(root)json_decref(root);
-    if(!ok)return false;
-    const std::string backup=std::string(sessionPath)+".bak";
-    std::remove(backup.c_str());
-    if(std::rename(sessionPath,backup.c_str())!=0&&errno!=ENOENT)return false;
-    if(std::rename(temporary.c_str(),sessionPath)==0){std::remove(backup.c_str());return true;}
-    std::rename(backup.c_str(),sessionPath);return false;
+    return storeSession(sessionPath,json_pack("{s:s,s:b}","refresh_token",refresh.c_str(),
+        "tv_browse_scope_denied",browseScopeDenied));
 }
 bool saveTvSession(const std::string& refresh){
-    if(mkdir("sdmc:/switch",0777)!=0&&errno!=EEXIST)return false;
-    if(mkdir("sdmc:/switch/OKSwitch",0777)!=0&&errno!=EEXIST)return false;
-    auto* root=json_pack("{s:s}","refresh_token",refresh.c_str());
-    const std::string temporary=std::string(tvSessionPath)+".tmp";
-    const bool ok=root&&json_dump_file(root,temporary.c_str(),JSON_INDENT(2))==0;
-    if(root)json_decref(root);
-    if(!ok)return false;
-    const std::string backup=std::string(tvSessionPath)+".bak";
-    std::remove(backup.c_str());
-    if(std::rename(tvSessionPath,backup.c_str())!=0&&errno!=ENOENT)return false;
-    if(std::rename(temporary.c_str(),tvSessionPath)==0){std::remove(backup.c_str());return true;}
-    std::rename(backup.c_str(),tvSessionPath);return false;
+    return storeSession(tvSessionPath,json_pack("{s:s}","refresh_token",refresh.c_str()));
 }
 }
 YouTubeProvider::YouTubeProvider(net::HttpClient& http,std::string proxyUrl,int maxHeight):http_(http),proxyUrl_(std::move(proxyUrl)),maxHeight_(maxHeight){
-    json_error_t error{};auto* config=json_load_file(configPath,0,&error);
+    json_error_t error{};auto* config=json_load_file(configPath.c_str(),0,&error);
     auto* client=json_object_get(config,"installed");if(!json_is_object(client))client=config;
     clientId_=field(client,"client_id");clientSecret_=field(client,"client_secret");if(config)json_decref(config);
-    auto* session=json_load_file(sessionPath,0,&error);refreshToken_=field(session,"refresh_token");
+    auto* session=json_load_file(sessionPath.c_str(),0,&error);refreshToken_=field(session,"refresh_token");
     accountBrowseScopeDenied_=json_is_true(json_object_get(session,"tv_browse_scope_denied"));
     if(session)json_decref(session);
-    session=json_load_file(tvSessionPath,0,&error);tvRefreshToken_=field(session,"refresh_token");
+    session=json_load_file(tvSessionPath.c_str(),0,&error);tvRefreshToken_=field(session,"refresh_token");
     if(session)json_decref(session);
     authenticated_.store(!refreshToken_.empty()||!tvRefreshToken_.empty());login_.authenticated=authenticated_.load();login_.message=login_.authenticated?"已保存 YouTube 登录":"尚未登录";
     if(authenticated_.load())profileImageUrl_=readProfileUrl();
@@ -267,12 +253,12 @@ YouTubeProvider::YouTubeProvider(net::HttpClient& http,std::string proxyUrl,int 
 YouTubeProvider::~YouTubeProvider(){shutdown();}
 void YouTubeProvider::shutdown(){
     profileCancel_.store(true);
-    if(mutex_){SDL_LockMutex(mutex_);stopping_=true;cancel_.store(true);if(condition_)SDL_CondSignal(condition_);SDL_UnlockMutex(mutex_);}
+    if(mutex_){SDL_LockMutex(mutex_);stopping_=true;cancel_.store(true);profileCancel_.store(true);if(condition_)SDL_CondSignal(condition_);SDL_UnlockMutex(mutex_);}
     if(thread_){SDL_WaitThread(thread_,nullptr);thread_=nullptr;}
     if(profileThread_){SDL_WaitThread(profileThread_,nullptr);profileThread_=nullptr;}
     if(condition_){SDL_DestroyCond(condition_);condition_=nullptr;}if(mutex_){SDL_DestroyMutex(mutex_);mutex_=nullptr;}
 }
-void YouTubeProvider::cancel(){cancel_.store(true);if(mutex_){SDL_LockMutex(mutex_);++serial_;pending_=false;ready_=false;login_.running=false;SDL_UnlockMutex(mutex_);}}
+void YouTubeProvider::cancel(){if(mutex_){SDL_LockMutex(mutex_);cancel_.store(true);++serial_;pending_=false;ready_=false;login_.running=false;SDL_UnlockMutex(mutex_);}}
 void YouTubeProvider::search(const std::string& value){if(!mutex_)return;SDL_LockMutex(mutex_);++serial_;action_=Action::Search;value_=value;pending_=true;ready_=false;cancel_.store(true);SDL_CondSignal(condition_);SDL_UnlockMutex(mutex_);}
 void YouTubeProvider::subscriptions(){if(!mutex_)return;SDL_LockMutex(mutex_);++serial_;action_=Action::Subscriptions;value_.clear();pending_=true;ready_=false;cancel_.store(true);SDL_CondSignal(condition_);SDL_UnlockMutex(mutex_);}
 void YouTubeProvider::accountHistory(){if(!mutex_)return;SDL_LockMutex(mutex_);++serial_;action_=Action::AccountHistory;value_.clear();pending_=true;ready_=false;cancel_.store(true);SDL_CondSignal(condition_);SDL_UnlockMutex(mutex_);}
@@ -286,14 +272,51 @@ void YouTubeProvider::durations(const std::vector<YouTubeItem>& items){
     }
     if(ids.empty()||!mutex_||!signedIn())return;
     SDL_LockMutex(mutex_);++serial_;action_=Action::Durations;value_=std::move(ids);pending_=true;ready_=false;
-    // Let the profile request finish first; this metadata request is optional.
     SDL_CondSignal(condition_);SDL_UnlockMutex(mutex_);
 }
 void YouTubeProvider::channelVideos(const std::string& value){if(!mutex_)return;SDL_LockMutex(mutex_);++serial_;action_=Action::ChannelVideos;value_=value;pending_=true;ready_=false;cancel_.store(true);SDL_CondSignal(condition_);SDL_UnlockMutex(mutex_);}
-void YouTubeProvider::playback(const std::string& value){if(!mutex_)return;SDL_LockMutex(mutex_);++serial_;action_=Action::Playback;value_=value;pending_=true;ready_=false;cancel_.store(true);SDL_CondSignal(condition_);SDL_UnlockMutex(mutex_);}
-void YouTubeProvider::beginLogin(){if(!mutex_)return;SDL_LockMutex(mutex_);++serial_;action_=Action::Login;value_.clear();pending_=true;ready_=false;login_={};login_.running=true;login_.message="正在申请配对码...";profileImageUrl_.clear();profileAttempted_=false;cancel_.store(true);SDL_CondSignal(condition_);SDL_UnlockMutex(mutex_);std::remove(profilePath);}
-void YouTubeProvider::beginTvLoginProbe(){if(!mutex_)return;SDL_LockMutex(mutex_);++serial_;action_=Action::TvLoginProbe;value_.clear();pending_=true;ready_=false;login_={};login_.running=true;login_.message="正在申请电视端实验配对码...";profileImageUrl_.clear();profileAttempted_=false;cancel_.store(true);SDL_CondSignal(condition_);SDL_UnlockMutex(mutex_);std::remove(profilePath);}
-void YouTubeProvider::signOut(){cancel();profileCancel_.store(true);authenticated_.store(false);refreshToken_.clear();token_.clear();tokenExpires_=0;tvRefreshToken_.clear();tvToken_.clear();tvTokenExpires_=0;tvRefreshError_.clear();SDL_LockMutex(mutex_);cookie_.clear();rejectedCookie_.clear();profileImageUrl_.clear();profileAttempted_=false;accountBrowseScopeDenied_=false;listCache_.clear();SDL_UnlockMutex(mutex_);std::remove(cookiePath);std::remove(sessionPath);std::remove(tvSessionPath);std::remove(profilePath);setLoginState({false,false,"","","已退出 YouTube 账号"});}
+void YouTubeProvider::playback(const std::string& value,int preferredHeight){
+    if(!mutex_)return;
+    SDL_LockMutex(mutex_);
+    ++serial_;action_=Action::Playback;value_=value;preferredHeight_=preferredHeight;
+    pending_=true;ready_=false;cancel_.store(true);SDL_CondSignal(condition_);
+    SDL_UnlockMutex(mutex_);
+}
+void YouTubeProvider::beginLogin(){if(!mutex_)return;SDL_LockMutex(mutex_);++serial_;action_=Action::Login;value_.clear();pending_=true;ready_=false;login_={};login_.running=true;login_.message="正在申请配对码...";cancel_.store(true);SDL_CondSignal(condition_);SDL_UnlockMutex(mutex_);}
+void YouTubeProvider::beginTvLoginProbe(){if(!mutex_)return;SDL_LockMutex(mutex_);++serial_;action_=Action::TvLoginProbe;value_.clear();pending_=true;ready_=false;login_={};login_.running=true;login_.message="正在申请电视端实验配对码...";cancel_.store(true);SDL_CondSignal(condition_);SDL_UnlockMutex(mutex_);}
+void YouTubeProvider::stopForSettingsChange(){
+    cancel();
+    if(!mutex_)return;
+    SDL_LockMutex(mutex_);
+    while(working_)SDL_CondWait(condition_,mutex_);
+    SDL_UnlockMutex(mutex_);
+}
+void YouTubeProvider::resetAccountView(){
+    if(!mutex_)return;
+    SDL_LockMutex(mutex_);
+    profileCancel_.store(true);
+    profileImageUrl_.clear();profileStatus_.clear();profileAttempted_=false;
+    listCache_.clear();++settingsRevision_;
+    SDL_UnlockMutex(mutex_);
+    std::remove(profilePath.c_str());
+}
+bool YouTubeProvider::signOut(){
+    stopForSettingsChange();
+    authenticated_.store(false);
+    refreshToken_.clear();token_.clear();tokenExpires_=0;
+    tvRefreshToken_.clear();tvToken_.clear();tvTokenExpires_=0;
+    tvRefreshError_.clear();accountBrowseScopeDenied_=false;
+    resetAccountView();
+    if(mutex_){
+        SDL_LockMutex(mutex_);cookie_.clear();rejectedCookie_.clear();SDL_UnlockMutex(mutex_);
+    }
+    bool ok=true;
+    for(const auto& path:{cookiePath,sessionPath,tvSessionPath,profilePath,
+            sessionPath+".tmp",sessionPath+".bak",tvSessionPath+".tmp",tvSessionPath+".bak"})
+        if(std::remove(path.c_str())!=0&&errno!=ENOENT)ok=false;
+    setLoginState({false,false,"","",ok?"已退出 YouTube 账号":"无法删除 SD 卡上的登录文件"});
+    return ok;
+}
 bool YouTubeProvider::poll(YouTubeResult& value){if(!mutex_)return false;SDL_LockMutex(mutex_);bool ready=ready_;if(ready){value=std::move(result_);ready_=false;}SDL_UnlockMutex(mutex_);return ready;}
 YouTubeLoginState YouTubeProvider::loginState(){if(!mutex_)return {};SDL_LockMutex(mutex_);auto value=login_;SDL_UnlockMutex(mutex_);return value;}
 std::string YouTubeProvider::profileImage(){if(!mutex_)return {};SDL_LockMutex(mutex_);auto value=profileImageUrl_;SDL_UnlockMutex(mutex_);return value;}
@@ -301,87 +324,98 @@ std::string YouTubeProvider::profileStatus(){if(!mutex_)return {};SDL_LockMutex(
 bool YouTubeProvider::signedIn() const{return authenticated_.load();}
 bool YouTubeProvider::configured() const{return (!clientId_.empty()&&!clientSecret_.empty())||!readCookie().empty();}
 void YouTubeProvider::reloadConfig(){
-    json_error_t error{};auto* config=json_load_file(configPath,0,&error);
-    if(config){auto* client=json_object_get(config,"installed");if(!json_is_object(client))client=config;
-        clientId_=field(client,"client_id");clientSecret_=field(client,"client_secret");json_decref(config);clearListCache();}
+    json_error_t error{};auto* config=json_load_file(configPath.c_str(),0,&error);
+    if(!config)return;
+    auto* client=json_object_get(config,"installed");if(!json_is_object(client))client=config;
+    auto id=field(client,"client_id"),secret=field(client,"client_secret");json_decref(config);
+    if(id==clientId_&&secret==clientSecret_)return;
+    stopForSettingsChange();
+    clientId_=std::move(id);clientSecret_=std::move(secret);
+    token_.clear();tvToken_.clear();tokenExpires_=tvTokenExpires_=0;
+    resetAccountView();
 }
 std::string YouTubeProvider::cookie(){SDL_LockMutex(mutex_);auto value=cookie_;SDL_UnlockMutex(mutex_);return value;}
-void YouTubeProvider::setProxy(const std::string& url){if(!mutex_)return;SDL_LockMutex(mutex_);if(proxyUrl_!=url){proxyUrl_=url;listCache_.clear();}SDL_UnlockMutex(mutex_);}
-void YouTubeProvider::clearListCache(){if(!mutex_)return;SDL_LockMutex(mutex_);listCache_.clear();SDL_UnlockMutex(mutex_);}
+void YouTubeProvider::setProxy(const std::string& url){
+    if(!mutex_)return;
+    SDL_LockMutex(mutex_);
+    if(proxyUrl_!=url){
+        proxyUrl_=url;listCache_.clear();++settingsRevision_;
+        profileCancel_.store(true);profileAttempted_=false;profileStatus_.clear();
+    }
+    SDL_UnlockMutex(mutex_);
+}
 std::string YouTubeProvider::proxy(){if(!mutex_)return {};SDL_LockMutex(mutex_);auto value=proxyUrl_;SDL_UnlockMutex(mutex_);return value;}
 void YouTubeProvider::setLoginState(const YouTubeLoginState& value){if(!mutex_)return;SDL_LockMutex(mutex_);login_=value;SDL_UnlockMutex(mutex_);}
 int YouTubeProvider::entry(void* self){return static_cast<YouTubeProvider*>(self)->run();}
 int YouTubeProvider::run(){
-    for(;;){SDL_LockMutex(mutex_);while(!pending_&&!stopping_)SDL_CondWait(condition_,mutex_);
-        if(stopping_){SDL_UnlockMutex(mutex_);return 0;}const Action action=action_;const auto value=value_;const unsigned serial=serial_;
-        pending_=false;cancel_.store(false);SDL_UnlockMutex(mutex_);
-        auto result=perform(action,value);SDL_LockMutex(mutex_);
+    for(;;){
+        SDL_LockMutex(mutex_);
+        while(!pending_&&!stopping_)SDL_CondWait(condition_,mutex_);
+        if(stopping_){SDL_UnlockMutex(mutex_);return 0;}
+        const Action action=action_;const auto value=value_;const unsigned serial=serial_;
+        const int preferredHeight=preferredHeight_;
+        pending_=false;working_=true;cancel_.store(false);SDL_UnlockMutex(mutex_);
+        auto result=perform(action,value,preferredHeight);
+        SDL_LockMutex(mutex_);
         if(!stopping_&&serial==serial_){result_=std::move(result);ready_=true;}
-        const bool loadProfile=action==Action::Home&&authenticated_.load()&&!clientId_.empty()
-            &&(!profileAttempted_||(profileImageUrl_.empty()&&SDL_GetTicks()-profileLastAttempt_>=60000));
-        if(loadProfile){profileAttempted_=true;profileLastAttempt_=SDL_GetTicks();profileStatus_="正在读取账号头像";}
-        SDL_UnlockMutex(mutex_);
-        // Profile lookup must not hold the request worker: the user may open a
-        // video immediately after the home feed arrives.
-        if(loadProfile&&!cancel_.load()){
-            if(profileThread_&&profileDone_.load()){SDL_WaitThread(profileThread_,nullptr);profileThread_=nullptr;}
-            if(!profileThread_){
-                profileToken_=std::time(nullptr)<tokenExpires_?token_:std::string();
-                profileRefreshToken_=refreshToken_;profileClientId_=clientId_;
-                profileClientSecret_=clientSecret_;profileProxy_=proxy();
-                profileTvToken_=std::time(nullptr)<tvTokenExpires_?tvToken_:std::string();
-                profileTvRefreshToken_=tvRefreshToken_;
-                if(!profileTvToken_.empty()||!profileTvRefreshToken_.empty()
-                    ||!profileToken_.empty()||!profileRefreshToken_.empty()){
-                    profileCancel_.store(false);profileDone_.store(false);
-                    profileThread_=SDL_CreateThread([](void* context)->int{
-                        auto* self=static_cast<YouTubeProvider*>(context);
-                        std::string tvToken=self->profileTvToken_;
-                        if(tvToken.empty()&&!self->profileTvRefreshToken_.empty()
-                            &&!self->profileCancel_.load()){
-                            auto* body=json_pack("{s:s,s:s,s:s,s:s}",
-                                "refresh_token",self->profileTvRefreshToken_.c_str(),
-                                "client_id",self->profileClientId_.c_str(),
-                                "client_secret",self->profileClientSecret_.c_str(),
-                                "grant_type","refresh_token");
-                            if(body){
-                                char* raw=json_dumps(body,JSON_COMPACT);json_decref(body);
-                                if(raw){net::HttpRequest req;req.url="https://www.youtube.com/o/oauth2/token";
-                                    req.method="POST";req.body=raw;free(raw);
-                                    req.headers={{"Content-Type","application/json"}};
-                                    req.proxyUrl=self->profileProxy_;req.cancel=&self->profileCancel_;
-                                    req.maxResponseBytes=256*1024;req.timeoutSeconds=12;
-                                    const auto response=self->http_.get(req);
-                                    if(response.succeeded){auto* root=parse(response.body);
-                                        tvToken=field(root,"access_token");if(root)json_decref(root);}
-                                }
-                            }
-                        }
-                        bool loaded=!tvToken.empty()&&!self->profileCancel_.load()
-                            &&self->loadTvProfileNow(tvToken,self->profileProxy_);
-                        std::string token=self->profileToken_;
-                        if(!loaded&&token.empty()&&!self->profileRefreshToken_.empty()
-                            &&!self->profileCancel_.load()){
-                            auto req=form("https://oauth2.googleapis.com/token",
-                                "client_id="+encode(self->profileClientId_)+"&client_secret="
-                                +encode(self->profileClientSecret_)+"&refresh_token="
-                                +encode(self->profileRefreshToken_)+"&grant_type=refresh_token",
-                                &self->profileCancel_);
-                            req.proxyUrl=self->profileProxy_;
-                            const auto response=self->http_.get(req);
-                            if(response.succeeded){auto* root=parse(response.body);
-                                token=field(root,"access_token");if(root)json_decref(root);}
-                        }
-                        if(!loaded&&!token.empty())self->loadProfileNow(token,self->profileProxy_);
-                        self->profileDone_.store(true);return 0;
-                    },"youtube-profile",this);
-                    if(!profileThread_)profileDone_.store(true);
-                }
-            }
-        }
+        working_=false;SDL_CondBroadcast(condition_);SDL_UnlockMutex(mutex_);
     }
 }
-YouTubeResult YouTubeProvider::perform(Action action,const std::string& value){
+
+// Only the serial request worker publishes snapshots to the avatar worker.
+// Start after obtaining the browse token, not after waiting for the whole feed.
+void YouTubeProvider::startProfile(){
+    if(profileThread_){
+        if(!profileDone_.load()&&!profileCancel_.load())return;
+        SDL_WaitThread(profileThread_,nullptr);profileThread_=nullptr;
+    }
+    SDL_LockMutex(mutex_);
+    const Uint32 now=SDL_GetTicks();
+    if(stopping_||cancel_.load()||!authenticated_.load()||clientId_.empty()
+        ||(profileAttempted_&&(!profileImageUrl_.empty()||now-profileLastAttempt_<60000))){
+        SDL_UnlockMutex(mutex_);return;
+    }
+    profileProxy_=proxyUrl_;
+    profileToken_=std::time(nullptr)<tokenExpires_?token_:std::string();
+    profileTvToken_=std::time(nullptr)<tvTokenExpires_?tvToken_:std::string();
+    profileRefreshToken_=refreshToken_;profileClientId_=clientId_;profileClientSecret_=clientSecret_;
+    if(profileTvToken_.empty()&&profileToken_.empty()&&profileRefreshToken_.empty()){
+        SDL_UnlockMutex(mutex_);return;
+    }
+    profileAttempted_=true;profileLastAttempt_=now;profileStatus_="正在读取账号头像";
+    profileCancel_.store(false);profileDone_.store(false);
+    SDL_UnlockMutex(mutex_);
+    profileThread_=SDL_CreateThread(profileEntry,"youtube-profile",this);
+    if(!profileThread_){
+        profileDone_.store(true);
+        SDL_LockMutex(mutex_);profileStatus_="无法启动头像加载";SDL_UnlockMutex(mutex_);
+    }
+}
+int YouTubeProvider::profileEntry(void* context){
+    auto* self=static_cast<YouTubeProvider*>(context);
+    const bool loaded=!self->profileTvToken_.empty()
+        &&self->loadTvProfileNow(self->profileTvToken_,self->profileProxy_);
+    std::string token=self->profileToken_;
+    if(!loaded&&token.empty()&&!self->profileRefreshToken_.empty()&&!self->profileCancel_.load()){
+        auto req=form("https://oauth2.googleapis.com/token",
+            "client_id="+encode(self->profileClientId_)+"&client_secret="
+            +encode(self->profileClientSecret_)+"&refresh_token="
+            +encode(self->profileRefreshToken_)+"&grant_type=refresh_token",
+            &self->profileCancel_);
+        req.proxyUrl=self->profileProxy_;
+        const auto response=self->http_.get(req);
+        auto* root=parse(response.body);
+        if(response.succeeded)token=field(root,"access_token");
+        json_decref(root);
+    }
+    if(!loaded&&!token.empty())self->loadProfileNow(token,self->profileProxy_);
+    SDL_LockMutex(self->mutex_);
+    if(!self->profileCancel_.load()&&self->profileImageUrl_.empty()
+        &&self->profileStatus_=="正在读取账号头像")self->profileStatus_="暂未获取到头像";
+    SDL_UnlockMutex(self->mutex_);
+    self->profileDone_.store(true);return 0;
+}
+YouTubeResult YouTubeProvider::perform(Action action,const std::string& value,int preferredHeight){
     const Uint32 ttl=action==Action::Search?10*60*1000u:
         action==Action::Subscriptions||action==Action::ChannelVideos?5*60*1000u:
         action==Action::AccountHistory?2*60*1000u:0;
@@ -400,7 +434,7 @@ YouTubeResult YouTubeProvider::perform(Action action,const std::string& value){
     YouTubeResult result;
     switch(action){case Action::Home:result=homeNow();break;case Action::Search:result=searchNow(value);break;
         case Action::Subscriptions:result=subscriptionsNow();break;case Action::ChannelVideos:result=channelVideosNow(value);break;
-        case Action::Playback:result=playbackNow(value);break;case Action::Login:result=loginNow();break;
+        case Action::Playback:result=playbackNow(value,preferredHeight);break;case Action::Login:result=loginNow();break;
         case Action::TvLoginProbe:result=tvLoginProbeNow();break;
         case Action::AccountHistory:result=personalBrowseNow("FEhistory","/feed/history","账号观看历史");break;
         case Action::Durations:result=durationsNow(value);break;default:break;}
@@ -469,9 +503,10 @@ YouTubeResult YouTubeProvider::personalBrowseNow(const char* browseId,const char
 YouTubeResult YouTubeProvider::accountBrowseNow(const char* browseId,const char* label){
     YouTubeResult result;
     const bool hasTvSession=!tvRefreshToken_.empty()||!tvToken_.empty();
-    if(!hasTvSession&&accountBrowseScopeDenied_){result.error="当前授权范围不支持电视端推荐和历史";return result;}
+    if(!hasTvSession&&accountBrowseScopeDenied_){startProfile();result.error="当前授权范围不支持电视端推荐和历史";return result;}
     const auto token=hasTvSession?tvBrowseToken():accessToken();
     if(token.empty()){result.error=hasTvSession&&!tvRefreshError_.empty()?tvRefreshError_:"配对登录暂不可用，请检查网络或重新配对";return result;}
+    startProfile();
     auto* body=json_pack("{s:{s:{s:s,s:s,s:s,s:s,s:s},s:{s:b,s:b}},s:{s:s,s:b},s:b,s:b,s:s}",
         "context","client","clientName","TVHTML5","clientVersion",tvVersion,"clientScreen","WATCH",
         "userAgent",tvAgent,"hl","zh-CN","user","enableSafetyMode",0,"lockedSafetyMode",0,
@@ -539,7 +574,7 @@ bool YouTubeProvider::loadTvProfileNow(const std::string& token,const std::strin
         {"X-Youtube-Client-Name","7"},{"X-Youtube-Client-Version",tvVersion}};
     const auto response=http_.get(req);
     if(!response.succeeded||profileCancel_.load()){
-        if(!profileCancel_.load()){SDL_LockMutex(mutex_);profileStatus_=response.statusCode>0
+        {SDL_LockMutex(mutex_);if(!profileCancel_.load())profileStatus_=response.statusCode>0
             ?"电视端头像 HTTP "+std::to_string(response.statusCode):"电视端头像网络请求失败";SDL_UnlockMutex(mutex_);}
         return false;
     }
@@ -551,7 +586,7 @@ bool YouTubeProvider::loadTvProfileNow(const std::string& token,const std::strin
             return;
         }
         if(!json_is_object(node))return;
-        const auto avatar=thumbnail(json_object_get(json_object_get(node,"accountPhoto"),"thumbnails"));
+        const auto avatar=thumbnail(json_object_get(json_object_get(node,"accountPhoto"),"thumbnails"),96);
         if(avatar.rfind("https://",0)==0){
             if(firstAvatar.empty())firstAvatar=avatar;
             if(json_is_true(json_object_get(node,"isSelected")))selectedAvatar=avatar;
@@ -563,7 +598,7 @@ bool YouTubeProvider::loadTvProfileNow(const std::string& token,const std::strin
     if(root)json_decref(root);
     const auto avatar=selectedAvatar.empty()?firstAvatar:selectedAvatar;
     if(avatar.empty()){
-        SDL_LockMutex(mutex_);profileStatus_="账号列表未返回头像";SDL_UnlockMutex(mutex_);
+        SDL_LockMutex(mutex_);if(!profileCancel_.load())profileStatus_="账号列表未返回头像";SDL_UnlockMutex(mutex_);
         return false;
     }
     SDL_LockMutex(mutex_);
@@ -584,7 +619,7 @@ void YouTubeProvider::loadProfileNow(const std::string& token,const std::string&
     if(!avatar.empty()&&avatar.rfind("https://",0)==0){
         SDL_LockMutex(mutex_);
         if(!stopping_&&!profileCancel_.load()&&authenticated_.load()){
-            profileImageUrl_=avatar;
+            profileImageUrl_=avatar;profileStatus_="头像地址已获取";
             saveProfileUrl(avatar);
         }
         SDL_UnlockMutex(mutex_);
@@ -764,7 +799,8 @@ YouTubeResult YouTubeProvider::channelVideosNow(const std::string& channelId){
     if(root)json_decref(root);
     result.succeeded=true;result.message="频道视频 "+std::to_string(result.items.size())+" 个";return result;
 }
-YouTubeResult YouTubeProvider::playbackNow(const std::string& videoId){
+YouTubeResult YouTubeProvider::playbackNow(const std::string& videoId,int preferredHeight){
+    const int heightLimit=preferredHeight>0?std::min(maxHeight_,preferredHeight):maxHeight_;
     YouTubeResult result;auto* body=json_pack("{s:{s:{s:s,s:s}},s:s,s:b}","context","client","clientName","ANDROID","clientVersion","20.10.38","videoId",videoId.c_str(),"contentCheckOk",1);
     if(!body){result.error="无法建立播放请求";return result;}char* raw=json_dumps(body,JSON_COMPACT);json_decref(body);if(!raw){result.error="无法编码播放请求";return result;}
     net::HttpRequest req;req.url="https://www.youtube.com/youtubei/v1/player?prettyPrint=false";req.method="POST";req.body=raw;free(raw);req.cancel=&cancel_;req.proxyUrl=proxy();req.maxResponseBytes=2*1024*1024;
@@ -781,7 +817,7 @@ YouTubeResult YouTubeProvider::playbackNow(const std::string& videoId){
         const int itag=(int)json_integer_value(json_object_get(format,"itag"));
         if(height==0&&itag==18)height=360;
         if(height==0&&itag==22)height=720;
-        if(!url.empty()&&height>progressiveHeight&&height<=maxHeight_
+        if(!url.empty()&&height>progressiveHeight&&height<=heightLimit
             &&mime.find("video/mp4")!=std::string::npos&&mime.find("avc1")!=std::string::npos){
             result.stream.url=url;progressiveHeight=height;
         }
@@ -794,7 +830,7 @@ YouTubeResult YouTubeProvider::playbackNow(const std::string& videoId){
         if(url.empty())continue;
         const int height=(int)json_integer_value(json_object_get(format,"height"));
         if(mime.find("video/mp4")!=std::string::npos&&mime.find("avc1")!=std::string::npos
-            &&height>videoHeight&&height<=maxHeight_){videoHeight=height;videoUrl=url;}
+            &&height>videoHeight&&height<=heightLimit){videoHeight=height;videoUrl=url;}
         if(mime.find("audio/mp4")!=std::string::npos&&mime.find("mp4a")!=std::string::npos){
             const long long bitrate=json_integer_value(json_object_get(format,"bitrate"));
             if(bitrate>audioBitrate){audioBitrate=bitrate;audioUrl=url;}
@@ -907,7 +943,7 @@ YouTubeResult YouTubeProvider::tvLoginProbeNow(){
     if(successes>0){
         tvToken_=access;tvTokenExpires_=std::time(nullptr)+std::max(60,tokenDuration)-60;
         if(!refresh.empty()&&saveTvSession(refresh)){
-            tvRefreshToken_=refresh;tvRefreshError_.clear();authenticated_.store(true);clearListCache();
+            tvRefreshToken_=refresh;tvRefreshError_.clear();authenticated_.store(true);resetAccountView();
             details+="电视端登录已保存";
         }else details+="电视端数据可读，但令牌未保存";
     }
@@ -923,7 +959,7 @@ YouTubeResult YouTubeProvider::loginNow(){
         setLoginState({true,false,"","","正在验证网页 Cookie..."});
         auto result=cookieBrowse(webCookie,"/feed/channels",true);
         if(result.succeeded&&!cancel_.load()){
-            clearListCache();
+            resetAccountView();
             SDL_LockMutex(mutex_);cookie_=webCookie;SDL_UnlockMutex(mutex_);
             authenticated_.store(true);result.message="网页 Cookie 登录成功 · 订阅频道 "+std::to_string(result.items.size())+" 个";
             setLoginState({false,true,"","",result.message});
@@ -950,7 +986,7 @@ YouTubeResult YouTubeProvider::loginNow(){
         if(!access.empty()&&!refresh.empty()){
             token_=access;refreshToken_=refresh;tokenExpires_=std::time(nullptr)+std::max(60,duration)-60;
             if(!saveSession(refresh)){result.error="登录成功，但无法保存到 SD 卡";setLoginState({false,false,url,userCode,result.error});return result;}
-            clearListCache();
+            resetAccountView();
             authenticated_.store(true);
             accountBrowseScopeDenied_=false;
             result.succeeded=true;result.message="YouTube 配对登录成功";setLoginState({false,true,"","",result.message});return result;

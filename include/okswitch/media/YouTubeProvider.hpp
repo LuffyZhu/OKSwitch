@@ -39,11 +39,12 @@ public:
     void subscriptions();
     void accountHistory();
     void channelVideos(const std::string& channelId);
-    void playback(const std::string& videoId);
+    void playback(const std::string& videoId, int preferredHeight = 0);
     void durations(const std::vector<YouTubeItem>& items);
     void beginLogin();
     void beginTvLoginProbe();
-    void signOut();
+    bool signOut();
+    unsigned settingsRevision() const { return settingsRevision_.load(); }
     void cancel();
     bool poll(YouTubeResult& result);
     YouTubeLoginState loginState();
@@ -59,8 +60,11 @@ private:
     enum class Action { None, Home, Search, Subscriptions, ChannelVideos, Playback, Login, TvLoginProbe, AccountHistory, Durations };
     static int entry(void* self);
     int run();
-    YouTubeResult perform(Action action, const std::string& value);
-    void clearListCache();
+    YouTubeResult perform(Action action, const std::string& value, int preferredHeight);
+    void resetAccountView();
+    void stopForSettingsChange();
+    void startProfile();
+    static int profileEntry(void* self);
     YouTubeResult homeNow();
     YouTubeResult searchNow(const std::string& query);
     YouTubeResult subscriptionsNow(int maxPages=5);
@@ -70,7 +74,7 @@ private:
     void loadProfileNow(const std::string& token,const std::string& proxyUrl);
     bool loadTvProfileNow(const std::string& token,const std::string& proxyUrl);
     YouTubeResult channelVideosNow(const std::string& channelId);
-    YouTubeResult playbackNow(const std::string& videoId);
+    YouTubeResult playbackNow(const std::string& videoId, int preferredHeight);
     YouTubeResult durationsNow(const std::string& ids);
     YouTubeResult loginNow();
     YouTubeResult tvLoginProbeNow();
@@ -89,6 +93,8 @@ private:
     std::atomic<bool> cancel_{false};
     std::atomic<bool> profileCancel_{false}, profileDone_{true};
     std::atomic<bool> authenticated_{false};
+    std::atomic<unsigned> settingsRevision_{0};
+    bool working_ = false;
     bool stopping_ = false, pending_ = false, ready_ = false;
     unsigned serial_ = 0;
     Action action_ = Action::None;
@@ -99,11 +105,12 @@ private:
     std::string profileImageUrl_;
     std::string profileStatus_;
     std::string profileToken_, profileProxy_, profileRefreshToken_, profileClientId_, profileClientSecret_;
-    std::string profileTvToken_, profileTvRefreshToken_;
+    std::string profileTvToken_;
     bool profileAttempted_ = false;
     bool accountBrowseScopeDenied_ = false;
     Uint32 profileLastAttempt_ = 0;
     int maxHeight_ = 720;
+    int preferredHeight_ = 0;
     std::time_t tokenExpires_ = 0;
     std::time_t tvTokenExpires_ = 0;
     YouTubeResult result_;

@@ -31,6 +31,7 @@ public:
     explicit NodeLatency(const std::vector<TrojanNode>& nodes);
     ~NodeLatency();
     void focus(size_t index){focus_.store(index);}
+    void finish(){stop_.store(true);}
     std::vector<int> snapshot();
 private:
     static int entry(void* context);

@@ -36,6 +36,6 @@ public:
 private:
     std::vector<PlaybackRecord> records_;
     std::vector<SeriesPlaybackPreferences> preferences_;
-    bool readable_=true;
+    bool readable_=false, preferencesReadable_=false;
 };
 }

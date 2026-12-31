@@ -6,6 +6,7 @@
 #include <atomic>
 #include <memory>
 #include <unordered_map>
+#include <vector>
 
 #include "okswitch/net/HttpClient.hpp"
 
@@ -18,6 +19,10 @@ public:
     ~PosterCache();
     void beginFrame(int loadBudget = 2);
     SDL_Texture* get(const std::string& url,const std::string& proxyUrl={});
+    // Call after visible artwork. Never competes for the initial page budget.
+    void prefetch(const std::string& url,const std::string& proxyUrl={});
+    // Called only when paging. Keep the avatar and overlapping work in flight.
+    void retainRequestsForPage(const std::vector<std::string>& visible);
     void clear();
     void setRenderer(SDL_Renderer* renderer);
     void shutdown();
@@ -26,6 +31,12 @@ public:
 private:
     struct Job { std::string url; unsigned generation; std::string proxyUrl;
         std::shared_ptr<std::atomic<bool>> cancel; };
+    struct Pending {
+        std::shared_ptr<std::atomic<bool>> cancel;
+        bool speculative;
+    };
+    SDL_Texture* lookup(const std::string& url,const std::string& proxyUrl,bool speculative);
+    void trim();
     struct Image {
         Job job;
         int width=0, height=0;
@@ -41,7 +52,7 @@ private:
     std::vector<SDL_Thread*> workers_;
     std::atomic<bool> stopping_{false};
     unsigned generation_=0;
-    std::shared_ptr<std::atomic<bool>> generationCancel_=std::make_shared<std::atomic<bool>>(false);
+    std::unordered_map<std::string,Pending> pending_;
     std::deque<Job> jobs_;
     std::deque<Image> completed_;
     net::HttpClient& httpClient_;
@@ -49,6 +60,8 @@ private:
     std::unordered_map<std::string, SDL_Texture*> textures_;
     std::unordered_map<std::string, std::string> errors_;
     std::unordered_map<std::string, Uint32> retryAt_;
+    std::unordered_map<std::string, Uint64> lastUse_;
+    Uint64 tick_ = 0;
     int loadBudget_ = 0;
 };
 }

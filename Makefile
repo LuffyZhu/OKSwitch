@@ -40,7 +40,7 @@ include $(DEVKITPRO)/libnx/switch_rules
 TARGET		:=	$(notdir $(CURDIR))
 APP_TITLE	:=	OKSwitch
 APP_AUTHOR	:=	LuffyZhu
-APP_VERSION	:=	1.1.9
+APP_VERSION	:=	1.1.10
 ICON		:=	icon.jpg
 BUILD		:=	build
 SOURCES		:=	source source/net source/config source/cloud source/media source/ui source/wasm3
@@ -193,6 +193,7 @@ all	:	$(OUTPUT).nro
 
 ifeq ($(strip $(NO_NACP)),)
 $(OUTPUT).nro	:	$(OUTPUT).elf $(OUTPUT).nacp
+$(OUTPUT).nro	:	$(wildcard $(TOPDIR)/romfs/* $(TOPDIR)/romfs/images/* $(TOPDIR)/romfs/fonts/*)
 else
 $(OUTPUT).nro	:	$(OUTPUT).elf
 endif
@@ -206,6 +207,9 @@ $(OUTPUT).nsp	:	$(OUTPUT).nso $(OUTPUT).npdm
 $(OUTPUT).nso	:	$(OUTPUT).elf
 
 endif
+
+OnlineUpdater.o: CXXFLAGS += -DOKSWITCH_VERSION='"$(APP_VERSION)"'
+OnlineUpdater.o: $(TOPDIR)/Makefile
 
 $(OUTPUT).elf	:	$(OFILES)
 

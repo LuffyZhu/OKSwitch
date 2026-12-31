@@ -1,18 +1,13 @@
 #include "okswitch/media/YouTubeHistory.hpp"
-#include <jansson.h>
+#include "okswitch/config/JsonStore.hpp"
 #include <algorithm>
-#include <cerrno>
 #include <cmath>
-#include <cstdio>
-#include <sys/stat.h>
 
 namespace okswitch::media {
 namespace {
-constexpr const char* historyPath="sdmc:/switch/OKSwitch/youtube-history.json";
+const auto historyPath=config::dataPath("youtube-history.json");
 std::string field(json_t* row,const char* key){auto* value=json_object_get(row,key);return json_is_string(value)?json_string_value(value):"";}
 bool save(const std::vector<YouTubeHistoryEntry>& items){
-    if(mkdir("sdmc:/switch",0777)!=0&&errno!=EEXIST)return false;
-    if(mkdir("sdmc:/switch/OKSwitch",0777)!=0&&errno!=EEXIST)return false;
     auto* root=json_array();if(!root)return false;
     for(const auto& item:items){
         auto* row=json_pack("{s:s,s:s,s:s,s:s,s:f,s:f,s:I}",
@@ -21,21 +16,22 @@ bool save(const std::vector<YouTubeHistoryEntry>& items){
             "duration",item.durationSeconds,"updated_at",(json_int_t)item.updatedAt);
         if(!row||json_array_append_new(root,row)!=0){json_decref(root);return false;}
     }
-    const std::string temp=std::string(historyPath)+".tmp";
-    const bool written=json_dump_file(root,temp.c_str(),JSON_INDENT(2)|JSON_ENSURE_ASCII)==0;
-    json_decref(root);if(!written)return false;
-    const std::string backup=std::string(historyPath)+".bak";
-    std::remove(backup.c_str());
-    const bool previous=std::rename(historyPath,backup.c_str())==0;
-    if(std::rename(temp.c_str(),historyPath)==0){if(previous)std::remove(backup.c_str());return true;}
-    if(previous)std::rename(backup.c_str(),historyPath);
-    return false;
+    const bool ok=config::saveJson(historyPath,root);
+    json_decref(root);return ok;
 }
 }
 bool YouTubeHistory::load(){
-    json_error_t error{};auto* root=json_load_file(historyPath,0,&error);
-    items_.clear();if(!root)return errno==ENOENT;
-    if(!json_is_array(root)){json_decref(root);return false;}
+    items_.clear();
+    auto* root=config::loadJson(historyPath,JSON_ARRAY,[](const json_t* rows){
+        for(size_t i=0;i<json_array_size(rows);++i){
+            const auto* row=json_array_get(rows,i);
+            if(!json_string_length(json_object_get(row,"id"))||!json_string_length(json_object_get(row,"title"))
+                ||!json_is_number(json_object_get(row,"position"))||!json_is_number(json_object_get(row,"duration")))return false;
+        }
+        return true;
+    });
+    readable_=root!=nullptr;
+    if(!readable_)return false;
     for(size_t i=0;i<json_array_size(root);++i){
         auto* row=json_array_get(root,i);YouTubeHistoryEntry entry;
         entry.id=field(row,"id");entry.title=field(row,"title");entry.channel=field(row,"channel");
@@ -50,7 +46,7 @@ bool YouTubeHistory::load(){
     return true;
 }
 bool YouTubeHistory::record(const YouTubeHistoryEntry& entry){
-    if(entry.id.empty()||entry.title.empty()||!std::isfinite(entry.positionSeconds)||!std::isfinite(entry.durationSeconds))return false;
+    if(!readable_||entry.id.empty()||entry.title.empty()||!std::isfinite(entry.positionSeconds)||!std::isfinite(entry.durationSeconds))return false;
     auto next=items_;
     next.erase(std::remove_if(next.begin(),next.end(),[&](const auto& old){return old.id==entry.id;}),next.end());
     next.insert(next.begin(),entry);if(next.size()>100)next.resize(100);

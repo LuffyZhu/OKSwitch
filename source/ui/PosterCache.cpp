@@ -12,11 +12,15 @@ extern "C" {
 #include <cstdint>
 #include <ctime>
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#endif
+#include "okswitch/config/JsonStore.hpp"
 
 namespace okswitch::ui
 {
 namespace {
-constexpr const char* artworkDirectory="sdmc:/switch/OKSwitch/youtube-artwork";
+const auto artworkDirectory=config::dataPath("youtube-artwork");
 constexpr size_t maxCachedArtwork=256*1024;
 std::string artworkPath(const std::string& url){
     uint64_t hash=14695981039346656037ULL;
@@ -40,7 +44,14 @@ bool readArtwork(const std::string& url,std::string& bytes){
 }
 void writeArtwork(const std::string& url,const std::string& bytes){
     if(url.size()>2048||bytes.empty()||bytes.size()>maxCachedArtwork)return;
-    mkdir("sdmc:/switch",0777);mkdir("sdmc:/switch/OKSwitch",0777);mkdir(artworkDirectory,0777);
+#ifdef __SWITCH__
+    mkdir("sdmc:/switch",0777);mkdir("sdmc:/switch/OKSwitch",0777);
+#endif
+#ifdef _WIN32
+    _mkdir(artworkDirectory.c_str());
+#else
+    mkdir(artworkDirectory.c_str(),0777);
+#endif
     const auto path=artworkPath(url);FILE* file=std::fopen(path.c_str(),"wb");if(!file)return;
     const uint32_t lengths[]={(uint32_t)url.size(),(uint32_t)bytes.size()};
     bool ok=std::fwrite(lengths,sizeof(lengths),1,file)==1
@@ -83,7 +94,7 @@ PosterCache::~PosterCache() { shutdown(); }
 void PosterCache::shutdown() {
     if(!mutex_&&!condition_)return;
     stopping_.store(true);
-    generationCancel_->store(true);
+    for(auto& entry:pending_)entry.second.cancel->store(true);
     if(mutex_){
         SDL_LockMutex(mutex_);
         jobs_.clear();
@@ -109,7 +120,8 @@ int PosterCache::workerLoop() {
         Image image;image.job=job;
         load(job.url,image);
         SDL_LockMutex(mutex_);
-        if(!stopping_.load()&&job.generation==generation_)completed_.push_back(std::move(image));
+        if(!stopping_.load()&&!job.cancel->load()&&job.generation==generation_)
+            completed_.push_back(std::move(image));
         SDL_UnlockMutex(mutex_);
     }
 }
@@ -123,6 +135,12 @@ void PosterCache::beginFrame(int loadBudget) {
     SDL_UnlockMutex(mutex_);
     for(auto& image:ready){
         if(image.job.generation!=generation_)continue;
+        const auto pending=pending_.find(image.job.url);
+        // A rapid return to a page can requeue a URL before the cancelled
+        // worker exits. Only the matching request may consume the slot.
+        if(pending==pending_.end()||pending->second.cancel!=image.job.cancel)continue;
+        const bool speculative=pending->second.speculative;
+        pending_.erase(pending);
         SDL_Texture* texture=nullptr;
         if(!image.pixels.empty()){
             texture=SDL_CreateTexture(renderer_,SDL_PIXELFORMAT_RGBA32,
@@ -134,39 +152,71 @@ void PosterCache::beginFrame(int loadBudget) {
             if(!texture)image.error=std::string("Texture: ")+SDL_GetError();
         }
         textures_[image.job.url]=texture;
-        errors_[image.job.url]=image.error;
-        if(texture)retryAt_.erase(image.job.url);
-        else retryAt_[image.job.url]=SDL_GetTicks()+30000;
+        if(texture){
+            errors_.erase(image.job.url);retryAt_.erase(image.job.url);
+        }else{
+            errors_[image.job.url]=image.error;
+            retryAt_[image.job.url]=SDL_GetTicks()+(speculative?3000:30000);
+        }
+    }
+    trim();
+}
+void PosterCache::trim(){
+    // Evict the least recently displayed images, never an active request.
+    while(textures_.size()>96){
+        auto oldest=textures_.end();
+        for(auto it=textures_.begin();it!=textures_.end();++it){
+            if(!it->second&&!retryAt_.count(it->first))continue;
+            if(oldest==textures_.end()||lastUse_.at(it->first)<lastUse_.at(oldest->first))oldest=it;
+        }
+        if(oldest==textures_.end())break;
+        if(oldest->second)SDL_DestroyTexture(oldest->second);
+        errors_.erase(oldest->first);retryAt_.erase(oldest->first);lastUse_.erase(oldest->first);
+        textures_.erase(oldest);
     }
 }
+void PosterCache::retainRequestsForPage(const std::vector<std::string>& visible){
+    if(!mutex_||pending_.empty())return;
+    for(auto it=pending_.begin();it!=pending_.end();){
+        if(std::find(visible.begin(),visible.end(),it->first)!=visible.end()){
+            it->second.speculative=false;
+            ++it;
+            continue;
+        }
+        it->second.cancel->store(true);
+        textures_.erase(it->first);lastUse_.erase(it->first);
+        it=pending_.erase(it);
+    }
+    SDL_LockMutex(mutex_);
+    jobs_.erase(std::remove_if(jobs_.begin(),jobs_.end(),[](const auto& job){
+        return job.cancel->load();
+    }),jobs_.end());
+    SDL_UnlockMutex(mutex_);
+}
+
 void PosterCache::clear() {
+    for(auto& entry:pending_)entry.second.cancel->store(true);
+    pending_.clear();
     if(mutex_){
         SDL_LockMutex(mutex_);
-        generationCancel_->store(true);
-        generationCancel_=std::make_shared<std::atomic<bool>>(false);
         ++generation_;jobs_.clear();completed_.clear();
         SDL_UnlockMutex(mutex_);
     }
-    // Keep successful thumbnails across category changes, bounded to 96.
+    // Keep successful thumbnails across category changes.
     for(auto it=textures_.begin();it!=textures_.end();){
-        if(stopping_.load()||!it->second||textures_.size()>96){
+        if(stopping_.load()||!it->second){
+            lastUse_.erase(it->first);
             if(it->second)SDL_DestroyTexture(it->second);
             it=textures_.erase(it);
         }else ++it;
     }
-    errors_.clear();retryAt_.clear();
+    errors_.clear();retryAt_.clear();trim();
 }
 
 void PosterCache::setRenderer(SDL_Renderer* renderer) {
-    if(mutex_){
-        SDL_LockMutex(mutex_);
-        generationCancel_->store(true);
-        generationCancel_=std::make_shared<std::atomic<bool>>(false);
-        ++generation_;jobs_.clear();completed_.clear();
-        SDL_UnlockMutex(mutex_);
-    }
+    clear();
     for(auto& item:textures_)if(item.second)SDL_DestroyTexture(item.second);
-    textures_.clear();errors_.clear();retryAt_.clear();renderer_=renderer;
+    textures_.clear();lastUse_.clear();renderer_=renderer;
 }
 
 std::string PosterCache::error(const std::string& url) const
@@ -175,29 +225,44 @@ std::string PosterCache::error(const std::string& url) const
     const auto found=errors_.find(url);
     return found==errors_.end()?std::string():found->second;
 }
-SDL_Texture* PosterCache::get(const std::string& url,const std::string& proxyUrl)
-{
-    if (url.empty()) return nullptr;
-    const auto found = textures_.find(url);
-    if (found != textures_.end()) {
+SDL_Texture* PosterCache::get(const std::string& url,const std::string& proxyUrl){
+    return lookup(url,proxyUrl,false);
+}
+
+void PosterCache::prefetch(const std::string& url,const std::string& proxyUrl){
+    if(loadBudget_<=0||pending_.size()>=2)return;
+    for(const auto& entry:pending_)if(!entry.second.speculative)return;
+    lookup(url,proxyUrl,true);
+}
+
+SDL_Texture* PosterCache::lookup(const std::string& url,const std::string& proxyUrl,bool speculative){
+    if(url.empty()||stopping_.load())return nullptr;
+    auto found=textures_.find(url);
+    if(found!=textures_.end()){
+        if(!speculative)lastUse_[url]=++tick_;
         if(found->second)return found->second;
+        if(!speculative){
+            auto pending=pending_.find(url);
+            if(pending!=pending_.end())pending->second.speculative=false;
+        }
         const auto retry=retryAt_.find(url);
         if(retry==retryAt_.end()||!SDL_TICKS_PASSED(SDL_GetTicks(),retry->second))return nullptr;
-        textures_.erase(found);retryAt_.erase(retry);
     }
-    if (loadBudget_ <= 0) return nullptr;
-    --loadBudget_;
-    textures_[url]=nullptr;
+    if(loadBudget_<=0)return nullptr;
     if(workers_.empty()){errors_[url]="Background loader unavailable";return nullptr;}
     SDL_LockMutex(mutex_);
     if(jobs_.size()<24){
         const bool avatar=url.find("ggpht.com")!=std::string::npos
             ||url.find("googleusercontent.com")!=std::string::npos;
-        if(avatar)jobs_.push_front({url,generation_,proxyUrl,generationCancel_});
-        else jobs_.push_back({url,generation_,proxyUrl,generationCancel_});
+        auto cancel=std::make_shared<std::atomic<bool>>(false);
+        pending_[url]={cancel,speculative};
+        Job job{url,generation_,proxyUrl,std::move(cancel)};
+        if(avatar&&!speculative)jobs_.push_front(std::move(job));
+        else jobs_.push_back(std::move(job));
+        --loadBudget_;
+        retryAt_.erase(url);errors_.erase(url);textures_[url]=nullptr;lastUse_[url]=++tick_;
         SDL_CondSignal(condition_);
     }
-    else textures_.erase(url);
     SDL_UnlockMutex(mutex_);
     return nullptr;
 }
@@ -238,13 +303,15 @@ bool PosterCache::load(const std::string& url, Image& image)
     }
     if(fromDisk){response.succeeded=true;response.statusCode=200;}
     else{
-        if(youtubeArtwork)request.maxResponseBytes=512*1024;
+        if(image.job.cancel->load())return false;
+        request.maxResponseBytes=youtubeArtwork?512*1024:4*1024*1024;
         response=httpClient_.get(request);
     }
+    if(image.job.cancel->load())return false;
     auto fail=[&](const std::string& message)->bool{
         image.error=message;
         if(fromDisk&&diskMutex_){SDL_LockMutex(diskMutex_);std::remove(artworkPath(url).c_str());SDL_UnlockMutex(diskMutex_);}
-        SDL_Log("Poster %s: %s",url.c_str(),message.c_str());
+        SDL_Log("Poster: %s",message.c_str());
         return false;
     };
     if (!response.succeeded) return fail("Download: "+response.error);
@@ -277,6 +344,7 @@ bool PosterCache::load(const std::string& url, Image& image)
     packet->data = bytes.data();
     packet->size = static_cast<int>(response.body.size());
 
+    context->max_pixels=4096*4096;
     int rc=avcodec_open2(context,codec,nullptr);
     const char* stage="open";
     if(rc>=0){stage="send";rc=avcodec_send_packet(context,packet);}
@@ -305,7 +373,7 @@ bool PosterCache::load(const std::string& url, Image& image)
         } else fail("Image conversion unavailable");
     }
     av_packet_free(&packet); av_frame_free(&frame); avcodec_free_context(&context);
-    if(!image.pixels.empty()&&youtubeArtwork&&!fromDisk&&diskMutex_){
+    if(!image.pixels.empty()&&youtubeArtwork&&!fromDisk&&diskMutex_&&!image.job.cancel->load()){
         SDL_LockMutex(diskMutex_);writeArtwork(url,response.body);SDL_UnlockMutex(diskMutex_);
     }
     return !image.pixels.empty();

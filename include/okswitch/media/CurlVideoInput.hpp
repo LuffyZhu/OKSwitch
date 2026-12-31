@@ -1,6 +1,9 @@
 #pragma once
 #include "okswitch/cloud/CloudDriveProvider.hpp"
 #include <curl/curl.h>
+#include <SDL2/SDL_thread.h>
+#include <charconv>
+#include <string_view>
 #include <mbedtls/aes.h>
 #include <algorithm>
 #include <cstdio>
@@ -40,7 +43,7 @@ class CurlVideoInput {
         bool succeeded = false;
     };
     cloud::PlaybackSource rangeSource_;
-    std::future<void> rangeWorker_;
+    SDL_Thread* rangeWorker_ = nullptr;
     std::mutex rangeMutex_;
     std::condition_variable rangeReady_;
     std::deque<Block> readyRanges_;
@@ -48,167 +51,202 @@ class CurlVideoInput {
     int64_t rangeTarget_ = 0, publishedSize_ = -1;
     int rangeFailure_ = 0;
     std::string rangeError_;
-    bool backgroundWorker_ = false;
-    void startRangeWorker() {
-        if (rangeWorker_.valid()) return;
-        int64_t initialPosition=position_;
-        for(const auto& cached:blocks_){
-            if(position_>=cached.begin&&position_<cached.begin+(int64_t)cached.data.size()){
-                const size_t offset=(size_t)(position_-cached.begin);
-                Block block;block.begin=position_;
-                block.data.assign(cached.data.begin()+offset,cached.data.end());
-                initialPosition=block.begin+block.data.size();
-                readyRanges_.push_back(std::move(block));
-                break;
-            }
+    // Googlevideo uses one continuous transfer per track, including the probe.
+    // Give the demuxer the first 32 KiB promptly, then publish larger blocks.
+    // Keep both queues small until the first video frame has been decoded.
+    size_t rangeLimit_ = 3;
+    long rangeStatus_ = 0;
+    long failedHttpStatus_ = 0;
+    struct RangeResponse {
+        CurlVideoInput& owner;
+        unsigned generation;
+        int64_t begin;
+        int64_t requestBegin;
+        long status = 0;
+        int64_t rangeBegin = -1, rangeEnd = -1, rangeSize = -1, contentLength = -1;
+        std::vector<unsigned char> pending;
+        bool received = false, invalid = false;
+        RangeResponse(CurlVideoInput& input, unsigned id, int64_t offset)
+            : owner(input), generation(id), begin(offset), requestBegin(offset) {}
+        static int64_t number(std::string_view value) {
+            int64_t n=-1;
+            if (value.empty()) return -1;
+            const auto end=value.data()+value.size();
+            const auto result=std::from_chars(value.data(),end,n);
+            return result.ec==std::errc() && result.ptr==end && n>=0 ? n : -1;
         }
-        rangeTarget_ = initialPosition;
-        const int64_t initialSize = size_;
-        const unsigned initialGeneration = rangeGeneration_.load();
-        rangeWorker_ = std::async(std::launch::async, [this, initialPosition, initialSize, initialGeneration]() {
-            unsigned generation = initialGeneration;
-            CurlVideoInput worker(rangeSource_, [this, &generation]() {
-                return stopping_.load() || generation != rangeGeneration_.load()
-                    || (interrupted_ && interrupted_());
+        void parseContentRange(std::string_view value) {
+            if (value.size()<7 || !curl_strnequal(value.data(),"bytes ",6)) { invalid=true; return; }
+            value.remove_prefix(6);
+            const auto slash=value.find('/');
+            if (slash==std::string_view::npos) { invalid=true; return; }
+            const auto total=value.substr(slash+1);
+            rangeSize=number(total);
+            if (rangeSize<0 && total!="*") { invalid=true; return; }
+            const auto span=value.substr(0,slash);
+            if (status==416 && span=="*") return;
+            const auto dash=span.find('-');
+            if (dash==std::string_view::npos) { invalid=true; return; }
+            rangeBegin=number(span.substr(0,dash));
+            rangeEnd=number(span.substr(dash+1));
+        }
+        bool obsolete() const {
+            return owner.stopping_.load() || generation != owner.rangeGeneration_.load();
+        }
+        bool publish() {
+            if (pending.empty()) return true;
+            std::unique_lock<std::mutex> lock(owner.rangeMutex_);
+            owner.rangeReady_.wait(lock,[&] {
+                return obsolete() || owner.readyRanges_.size()<owner.rangeLimit_;
             });
-            worker.backgroundWorker_ = true;
-            worker.position_ = initialPosition;
-            worker.size_ = initialSize;
-            worker.rangeMulti_ = rangeMulti_; rangeMulti_ = nullptr;
-            // A continuous media response can last for hours. Bound idle time,
-            // not total transfer time, and resume from the last published byte.
-            curl_easy_setopt(worker.curl_,CURLOPT_TIMEOUT,0L);
-            curl_easy_setopt(worker.curl_,CURLOPT_LOW_SPEED_LIMIT,1024L);
-            curl_easy_setopt(worker.curl_,CURLOPT_LOW_SPEED_TIME,10L);
-            struct StreamState {
-                CurlVideoInput* owner;
-                unsigned generation;
-                int64_t begin;
-                int64_t requestBegin;
-                long status = 0;
-                long long rangeBegin = -1, rangeEnd = -1, rangeSize = -1;
-                std::vector<unsigned char> pending;
-                bool received = false;
-            };
-            auto publish = [](StreamState& state) -> bool {
-                if(state.pending.empty())return true;
-                auto& owner=*state.owner;
-                std::unique_lock<std::mutex> lock(owner.rangeMutex_);
-                while(owner.readyRanges_.size()>=32
-                    &&!owner.stopping_.load()&&state.generation==owner.rangeGeneration_.load()
-                    &&!(owner.interrupted_&&owner.interrupted_()))
-                    owner.rangeReady_.wait_for(lock,std::chrono::milliseconds(20));
-                if(owner.stopping_.load()||state.generation!=owner.rangeGeneration_.load()
-                    ||(owner.interrupted_&&owner.interrupted_()))return false;
-                Block block;block.begin=state.begin;block.data=std::move(state.pending);
-                state.begin+=block.data.size();owner.received_+=block.data.size();
-                owner.readyRanges_.push_back(std::move(block));owner.rangeReady_.notify_all();
-                return true;
-            };
-            int retries=0;
-            for (;;) {
-                {
-                    std::unique_lock<std::mutex> lock(rangeMutex_);
-                    rangeReady_.wait(lock, [&]() { return stopping_.load()
-                        || generation != rangeGeneration_.load()
-                        || (readyRanges_.size() < 32 && !rangeFailure_); });
-                    if (stopping_.load()) break;
-                    if (generation != rangeGeneration_.load()) {
-                        generation = rangeGeneration_.load();
-                        worker.position_ = rangeTarget_;
-                        retries=0;
-                    }
+            if (obsolete()) return false;
+            const auto length = pending.size();
+            owner.readyRanges_.push_back({begin,std::move(pending)});
+            begin += length;
+            pending.clear();
+            owner.rangeReady_.notify_all();
+            return true;
+        }
+        static size_t onHeader(char* data, size_t size, size_t count, void* opaque) {
+            auto& state = *static_cast<RangeResponse*>(opaque);
+            const std::string line(data,size*count);
+            if (line.rfind("HTTP/",0)==0) {
+                std::sscanf(line.c_str(),"HTTP/%*s %ld",&state.status);
+                state.rangeBegin=state.rangeEnd=state.rangeSize=state.contentLength=-1;
+                state.invalid=false;
+            } else if (!state.received) {
+                auto field=std::string_view(line);
+                const auto colon=field.find(':');
+                if (colon==std::string_view::npos) return line.size();
+                auto value=field.substr(colon+1);
+                while (!value.empty() && (value.front()==' ' || value.front()=='\t')) value.remove_prefix(1);
+                while (!value.empty() && (value.back()=='\r' || value.back()=='\n'
+                    || value.back()==' ' || value.back()=='\t')) value.remove_suffix(1);
+                if ((state.status==206 || state.status==416) && colon==13 &&
+                    curl_strnequal(line.c_str(),"Content-Range:",14)) state.parseContentRange(value);
+                else if (colon==14 && curl_strnequal(line.c_str(),"Content-Length:",15)) {
+                    state.contentLength=number(value);
+                    if (state.contentLength<0) state.invalid=true;
+                    if (state.status==200) state.rangeSize=state.contentLength;
                 }
-                if(worker.size_>=0&&worker.position_>=worker.size_){
-                    std::lock_guard<std::mutex> lock(rangeMutex_);
-                    if(generation==rangeGeneration_.load())rangeFailure_=AVERROR_EOF;
-                    rangeReady_.notify_all();continue;
-                }
-                StreamState state{this,generation,worker.position_,worker.position_};
-                const std::string range=std::to_string(worker.position_)+"-";
-                curl_easy_setopt(worker.curl_,CURLOPT_RANGE,range.c_str());
-                curl_easy_setopt(worker.curl_,CURLOPT_WRITEFUNCTION,
-                    +[](char* data,size_t size,size_t count,void* opaque)->size_t{
-                        auto& state=*static_cast<StreamState*>(opaque);
-                        const size_t bytes=size*count;
-                        if(state.status!=206&&(state.status!=200||state.requestBegin!=0))return 0;
-                        if(state.status==206&&state.rangeBegin!=state.requestBegin)return 0;
-                        state.received=true;
-                        state.pending.insert(state.pending.end(),data,data+bytes);
-                        if(state.pending.size()>=64*1024){
-                            auto& owner=*state.owner;
-                            std::unique_lock<std::mutex> lock(owner.rangeMutex_);
-                            while(owner.readyRanges_.size()>=32&&!owner.stopping_.load()
-                                &&state.generation==owner.rangeGeneration_.load()
-                                &&!(owner.interrupted_&&owner.interrupted_()))
-                                owner.rangeReady_.wait_for(lock,std::chrono::milliseconds(20));
-                            if(owner.stopping_.load()||state.generation!=owner.rangeGeneration_.load()
-                                ||(owner.interrupted_&&owner.interrupted_()))return 0;
-                            Block block;block.begin=state.begin;block.data=std::move(state.pending);
-                            state.begin+=block.data.size();owner.received_+=block.data.size();
-                            owner.readyRanges_.push_back(std::move(block));owner.rangeReady_.notify_all();
-                        }
-                        return bytes;
-                    });
-                curl_easy_setopt(worker.curl_,CURLOPT_WRITEDATA,&state);
-                curl_easy_setopt(worker.curl_,CURLOPT_HEADERFUNCTION,
-                    +[](char* data,size_t size,size_t count,void* opaque)->size_t{
-                        auto& state=*static_cast<StreamState*>(opaque);
-                        const size_t bytes=size*count;
-                        if(bytes>=5&&curl_strnequal(data,"HTTP/",5)){
-                            long code=0;std::sscanf(data,"HTTP/%*s %ld",&code);state.status=code;
-                            state.rangeBegin=state.rangeEnd=state.rangeSize=-1;
-                        }else if(bytes>=14&&curl_strnequal(data,"Content-Range:",14)){
-                            std::sscanf(data+14," bytes %lld-%lld/%lld",
-                                &state.rangeBegin,&state.rangeEnd,&state.rangeSize);
-                            if(state.rangeSize>0){
-                                std::lock_guard<std::mutex> lock(state.owner->rangeMutex_);
-                                state.owner->publishedSize_=state.rangeSize;
-                            }
-                        }
-                        return bytes;
-                    });
-                curl_easy_setopt(worker.curl_,CURLOPT_HEADERDATA,&state);
-                curl_easy_setopt(worker.curl_,CURLOPT_XFERINFODATA,&worker);
-                ++requests_;
-                const CURLcode rc=curl_easy_perform(worker.curl_);
-                long status=0;curl_easy_getinfo(worker.curl_,CURLINFO_RESPONSE_CODE,&status);
-                if(rc==CURLE_OK&&state.received)publish(state);
-                bool retry=false;
-                {
-                    std::lock_guard<std::mutex> lock(rangeMutex_);
-                    if(generation!=rangeGeneration_.load())continue;
-                    const bool complete=rc==CURLE_OK&&state.received
-                        &&(state.rangeSize<=0||state.begin>=state.rangeSize);
-                    if(complete)rangeFailure_=AVERROR_EOF;
-                    else if(!(interrupted_&&interrupted_())&&status!=403&&status!=404
-                        &&status!=416&&(state.begin>state.requestBegin||retries<4)){
-                        // Proxy connections can close after delivering some
-                        // data. Continue at the first unpublished byte, and
-                        // reset the retry budget when the stream makes progress.
-                        if(state.begin>state.requestBegin)retries=0;
-                        else ++retries;
-                        worker.position_=state.begin;
-                        retry=true;
-                    }else{
-                        rangeFailure_=(interrupted_&&interrupted_())?AVERROR_EXIT:AVERROR(EIO);
-                        rangeError_=status>=400?"HTTP "+std::to_string(status):curl_easy_strerror(rc);
-                    }
-                    rangeReady_.notify_all();
-                }
-                if(retry){SDL_Delay(150*std::max(1,retries));continue;}
             }
-        });
+            return line.size();
+        }
+        bool validateResponse(size_t bytes) {
+            if (invalid) return false;
+            if (status==206) {
+                if (rangeBegin!=requestBegin || rangeEnd<rangeBegin || rangeEnd==INT64_MAX
+                    || (rangeSize>=0 && rangeSize<=rangeEnd)
+                    || (contentLength>=0 && contentLength!=rangeEnd-rangeBegin+1)) return false;
+            } else if (status!=200 || requestBegin!=0) return false;
+            if (!received) {
+                std::lock_guard<std::mutex> lock(owner.rangeMutex_);
+                if (obsolete()) return false;
+                // A reconnect must never splice together different representations.
+                if (owner.publishedSize_>=0 && rangeSize>=0 && owner.publishedSize_!=rangeSize) return false;
+                if (rangeSize<0) rangeSize=owner.publishedSize_;
+                if (rangeSize>=0 && rangeEnd>=rangeSize) return false;
+                owner.publishedSize_=rangeSize;
+            }
+            const auto limit=status==206 ? rangeEnd+1 : rangeSize;
+            return limit<0 || (begin<=limit && bytes+pending.size()<=static_cast<uint64_t>(limit-begin));
+        }
+        static size_t onData(char* data, size_t size, size_t count, void* opaque) {
+            auto& state = *static_cast<RangeResponse*>(opaque);
+            if (state.obsolete()) return 0;
+            const size_t bytes=size*count;
+            // Never feed an error page to the demuxer. Leave HTTP status
+            // handling (including retryable service errors) to the worker.
+            if (state.status>=400) return 0;
+            if (!state.validateResponse(bytes)) { state.invalid=true; return 0; }
+            state.received=true;
+            state.owner.received_+=bytes;
+            state.pending.insert(state.pending.end(),data,data+bytes);
+            const size_t threshold=state.begin==state.requestBegin?32768:65536;
+            if (state.pending.size()>=threshold && !state.publish()) return 0;
+            return bytes;
+        }
+    };
+    void streamRanges() {
+        unsigned generation=rangeGeneration_.load();
+        int retries=0;
+        // The same easy handle owns the connection across header, body
+        // and retries. Exiting a controller menu does not need a new TLS handshake.
+        curl_easy_setopt(curl_,CURLOPT_TIMEOUT,0L);
+        curl_easy_setopt(curl_,CURLOPT_LOW_SPEED_LIMIT,1024L);
+        curl_easy_setopt(curl_,CURLOPT_LOW_SPEED_TIME,10L);
+        curl_easy_setopt(curl_,CURLOPT_WRITEFUNCTION,RangeResponse::onData);
+        curl_easy_setopt(curl_,CURLOPT_HEADERFUNCTION,RangeResponse::onHeader);
+        curl_easy_setopt(curl_,CURLOPT_XFERINFOFUNCTION,
+            +[](void* opaque,curl_off_t,curl_off_t,curl_off_t,curl_off_t)->int{
+                return static_cast<RangeResponse*>(opaque)->obsolete()?1:0;
+            });
+        for (;;) {
+            std::unique_lock<std::mutex> lock(rangeMutex_);
+            rangeReady_.wait(lock,[&] {
+                return stopping_.load() || generation!=rangeGeneration_.load()
+                    || (!rangeFailure_ && readyRanges_.size()<rangeLimit_);
+            });
+            if (stopping_.load()) return;
+            if (generation!=rangeGeneration_.load()) {
+                generation=rangeGeneration_.load();
+                retries=0;
+            }
+            if (publishedSize_>=0 && rangeTarget_>=publishedSize_) {
+                rangeFailure_=AVERROR_EOF;
+                rangeReady_.notify_all();
+                continue;
+            }
+            RangeResponse state{*this,generation,rangeTarget_};
+            lock.unlock();
+            const auto range=std::to_string(state.begin)+"-";
+            curl_easy_setopt(curl_,CURLOPT_RANGE,range.c_str());
+            curl_easy_setopt(curl_,CURLOPT_WRITEDATA,&state);
+            curl_easy_setopt(curl_,CURLOPT_HEADERDATA,&state);
+            curl_easy_setopt(curl_,CURLOPT_XFERINFODATA,&state);
+            ++requests_;
+            const CURLcode rc=curl_easy_perform(curl_);
+            long status=0;
+            curl_easy_getinfo(curl_,CURLINFO_RESPONSE_CODE,&status);
+            if (rc==CURLE_OK && state.received) state.publish();
+            lock.lock();
+            if (state.obsolete()) continue;
+            rangeTarget_=state.begin;
+            const bool atEnd=status==416 && state.requestBegin>0 && !state.invalid
+                && state.rangeSize==state.requestBegin && (publishedSize_<0 || publishedSize_==state.rangeSize);
+            const bool complete=rc==CURLE_OK && state.received
+                && (state.rangeSize>=0 ? state.begin==state.rangeSize : status==200);
+            if (complete || atEnd) {
+                publishedSize_=rangeTarget_;
+                rangeFailure_=AVERROR_EOF;
+            } else if (!state.invalid && rc!=CURLE_RANGE_ERROR
+                       && (status<400 || status>=500 || status==408 || status==429)
+                       && (state.begin>state.requestBegin || retries<4)) {
+                // A short response is resumable at the first unpublished byte.
+                retries=state.begin>state.requestBegin?0:retries+1;
+                if (retries) rangeReady_.wait_for(lock,std::chrono::milliseconds(150*retries),
+                    [&] {return state.obsolete();});
+            } else {
+                rangeFailure_=AVERROR(EIO);
+                rangeStatus_=status;
+                rangeError_=status>=400?"HTTP "+std::to_string(status):
+                    state.invalid || rc==CURLE_RANGE_ERROR ? "视频分段响应与请求不一致" :
+                    rc==CURLE_OK ? "视频响应为空" : curl_easy_strerror(rc);
+            }
+            rangeReady_.notify_all();
+        }
     }
     int readBuffered(uint8_t* output, int capacity) {
-        startRangeWorker();
-        std::unique_lock<std::mutex> lock(rangeMutex_);
-        // A pause/menu press can interrupt an in-flight request. It is not a
-        // permanent stream failure; restart from the consumer position.
-        if (rangeFailure_ == AVERROR_EXIT) {
-            rangeTarget_ = position_; readyRanges_.clear(); rangeFailure_ = 0;
-            ++rangeGeneration_; rangeReady_.notify_all();
+        if (!rangeWorker_) {
+            rangeTarget_=position_;
+            rangeWorker_=SDL_CreateThread([](void* opaque)->int {
+                static_cast<CurlVideoInput*>(opaque)->streamRanges();
+                return 0;
+            },"video-range",this);
+            if (!rangeWorker_) { error="无法创建视频下载线程"; return AVERROR(ENOMEM); }
         }
+        std::unique_lock<std::mutex> lock(rangeMutex_);
+        // A button can interrupt this read without throwing away the transfer.
         while (readyRanges_.empty() && !rangeFailure_) {
             if (stopping_.load() || (interrupted_ && interrupted_())) return AVERROR_EXIT;
             rangeReady_.wait_for(lock, std::chrono::milliseconds(20));
@@ -229,12 +267,11 @@ class CurlVideoInput {
             }
             return static_cast<int>(count);
         }
-        if (rangeFailure_) { error = rangeError_; return rangeFailure_; }
+        if (rangeFailure_) { error = rangeError_; failedHttpStatus_=rangeStatus_; return rangeFailure_; }
         return AVERROR(EIO);
     }
     CURL* curl_ = nullptr;
     CURL* segmentCurl_ = nullptr;
-    CURLM* rangeMulti_ = nullptr;
     bool reuseRangeConnections_ = false;
     curl_slist* headers_ = nullptr;
     std::array<Block, 16> blocks_;
@@ -568,9 +605,15 @@ class CurlVideoInput {
     }
 public:
     bool isSegmented() const { return segmented_; }
-    void enableNonBlocking() {
+    bool streamingRange() const {return reuseRangeConnections_ && !segmented_;}
+    long failedHttpStatus() const {return failedHttpStatus_;}
+    void enableNonBlocking(bool audioOnly=false) {
         nonBlocking_ = true;
-        if (reuseRangeConnections_ && !segmented_ && !backgroundWorker_) startRangeWorker();
+        if(streamingRange()){
+            std::lock_guard<std::mutex> lock(rangeMutex_);
+            rangeLimit_=audioOnly?8:64;
+            rangeReady_.notify_all();
+        }
     }
     bool prebufferAtSeconds(double seconds, size_t count) {
         if (!segmented_) return true;
@@ -720,11 +763,16 @@ public:
         curl_easy_setopt(curl_, CURLOPT_PROXY, source.proxyUrl.c_str());
         if (!source.proxyUrl.empty()) curl_easy_setopt(curl_, CURLOPT_NOPROXY, "");
         curl_easy_setopt(curl_, CURLOPT_HTTPHEADER, headers_);
+#if LIBCURL_VERSION_NUM >= 0x075500
+        curl_easy_setopt(curl_, CURLOPT_PROTOCOLS_STR, "http,https");
+        curl_easy_setopt(curl_, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+#else
         curl_easy_setopt(curl_, CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
         curl_easy_setopt(curl_, CURLOPT_REDIR_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+#endif
         curl_easy_setopt(curl_, CURLOPT_CAINFO, "romfs:/cacert.pem");
         curl_easy_setopt(curl_, CURLOPT_SSLVERSION,
-            (long)(CURL_SSLVERSION_TLSv1_2 | CURL_SSLVERSION_MAX_TLSv1_2));
+            static_cast<long>(CURL_SSLVERSION_TLSv1_2) | static_cast<long>(CURL_SSLVERSION_MAX_TLSv1_2));
         curl_easy_setopt(curl_, CURLOPT_FOLLOWLOCATION, 1L);
         curl_easy_setopt(curl_, CURLOPT_MAXREDIRS, 5L);
         curl_easy_setopt(curl_, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
@@ -743,12 +791,14 @@ public:
         if(segmented_)segmentCurl_=curl_easy_duphandle(curl_);
     }
     ~CurlVideoInput() {
-        stopping_.store(true, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lock(rangeMutex_);
+            stopping_.store(true, std::memory_order_relaxed);
+            rangeReady_.notify_all();
+        }
         cancelPrefetch_.store(true, std::memory_order_relaxed);
-        rangeReady_.notify_all();
-        if (rangeWorker_.valid()) rangeWorker_.wait();
+        if (rangeWorker_) SDL_WaitThread(rangeWorker_,nullptr);
         if (prefetch_.valid()) prefetch_.wait();
-        if (rangeMulti_) curl_multi_cleanup(rangeMulti_);
         if (segmentCurl_) curl_easy_cleanup(segmentCurl_);
         if (curl_) curl_easy_cleanup(curl_);
         curl_slist_free_all(headers_);
@@ -760,7 +810,7 @@ public:
         if (capacity <= 0) return AVERROR(EINVAL);
         if (s.size_ >= 0 && s.position_ >= s.size_) return AVERROR_EOF;
         if (s.segmented_) return readSegmented(s, output, capacity);
-        if (s.reuseRangeConnections_ && s.nonBlocking_ && !s.backgroundWorker_)
+        if (s.streamingRange())
             return s.readBuffered(output, capacity);
         Block* block = nullptr;
         for (auto& candidate : s.blocks_)
@@ -770,13 +820,7 @@ public:
             }
         if (!block) {
             s.error.clear();
-            // Container probing needs small ranges at the head/tail, not a full
-            // media block. Return to large blocks once playback begins.
-            // Googlevideo startup previously needed four separate 128 KiB
-            // requests to reach 512 KiB. One larger range avoids those extra
-            // proxy/TLS round trips; playback still switches to streaming.
-            const size_t fetchSize=s.backgroundWorker_?256*1024:
-                s.reuseRangeConnections_&&!s.nonBlocking_?512*1024:blockSize;
+            const size_t fetchSize=blockSize;
             const int64_t fetchBegin = (s.position_ / (int64_t)fetchSize) * (int64_t)fetchSize;
             const bool readAhead = s.lastFetchBegin_ >= 0
                 && fetchBegin > s.lastFetchBegin_
@@ -788,7 +832,7 @@ public:
             // fetch the requested block for those random seeks; starting four
             // speculative TLS transfers here congests the emulator SSL service.
             // Once FFmpeg reads forward, use the provider's full read-ahead.
-            const size_t fetchCount = readAhead && !s.reuseRangeConnections_ ? s.parallelFetches_ : 1;
+            const size_t fetchCount = readAhead ? s.parallelFetches_ : 1;
             transfers.reserve(fetchCount);
             for (size_t i = 0; i < fetchCount; ++i) {
                 const int64_t begin = fetchBegin + static_cast<int64_t>(i * fetchSize);
@@ -806,8 +850,7 @@ public:
                 const int64_t end = std::min<int64_t>(INT64_MAX - wanted, begin)+wanted-1;
                 transfer.range = std::to_string(begin) + "-" + std::to_string(end);
             }
-            CURLM* multi = s.reuseRangeConnections_ ? s.rangeMulti_ : nullptr;
-            if (!multi) { multi = curl_multi_init(); if (s.reuseRangeConnections_) s.rangeMulti_ = multi; }
+            CURLM* multi = curl_multi_init();
             if (!multi) return AVERROR(ENOMEM);
             for (auto& transfer : transfers) {
                 transfer.easy = curl_easy_duphandle(s.curl_);
@@ -852,7 +895,7 @@ public:
                 curl_easy_cleanup(transfer.easy);
                 transfer.easy = nullptr;
             }
-            if (multi && !s.reuseRangeConnections_) curl_multi_cleanup(multi);
+            curl_multi_cleanup(multi);
             if (s.interrupted_ && s.interrupted_()) return AVERROR_EXIT;
 
             for (auto& transfer : transfers) {
@@ -891,9 +934,6 @@ public:
                 const bool permanent=s.error.rfind("HTTP 403",0)==0||s.error.rfind("HTTP 404",0)==0
                     ||s.error.rfind("HTTP 416",0)==0;
                 if(!permanent&&s.consecutiveReadErrors_++<2){
-                    // A failed range can leave a stale connection in the
-                    // multi handle. Retry with a new proxy/TLS connection.
-                    if(s.rangeMulti_){curl_multi_cleanup(s.rangeMulti_);s.rangeMulti_=nullptr;}
                     SDL_Delay(150);return read(opaque,output,capacity);
                 }
                 s.consecutiveReadErrors_=0;
@@ -918,8 +958,15 @@ public:
         else if (whence != SEEK_SET) return AVERROR(EINVAL);
         if (offset < -base || (offset > 0 && base > INT64_MAX - offset)) return AVERROR(EINVAL);
         const int64_t target = base + offset;
-        if (target != s.position_ && s.rangeWorker_.valid()) {
+        if (target != s.position_ && s.rangeWorker_) {
             std::lock_guard<std::mutex> lock(s.rangeMutex_);
+            // Forward seeks within already received data need no new request.
+            if(!s.readyRanges_.empty() && target>=s.readyRanges_.front().begin
+                && target<s.readyRanges_.back().begin+(int64_t)s.readyRanges_.back().data.size()){
+                s.position_=target;
+                return target;
+            }
+            s.failedHttpStatus_=0;s.rangeStatus_=0;s.error.clear();
             s.rangeTarget_ = target;
             s.readyRanges_.clear();
             s.rangeFailure_ = 0;

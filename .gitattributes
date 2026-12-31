@@ -1,0 +1,3 @@
+# The font verification script checks the original license bytes.
+romfs/fonts/OFL.txt text eol=lf whitespace=-blank-at-eol
+romfs/fonts/*.ttf binary

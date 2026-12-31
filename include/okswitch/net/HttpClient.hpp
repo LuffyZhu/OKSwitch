@@ -31,6 +31,9 @@ struct HttpRequest
     // requests should set a bound so concurrent providers cannot exhaust RAM.
     size_t maxResponseBytes = 0;
     const std::atomic<bool>* cancel = nullptr;
+    // For a speed probe only. An intentional stop at maxResponseBytes then
+    // counts as a complete sample. All ordinary requests retain the strict cap.
+    bool samplePrefix = false;
 };
 
 struct HttpResponse
@@ -41,6 +44,7 @@ struct HttpResponse
     std::string effectiveUrl;
     std::string body;
     std::string error;
+    Uint32 firstByteMs = 0, elapsedMs = 0;
 };
 
 class HttpClient

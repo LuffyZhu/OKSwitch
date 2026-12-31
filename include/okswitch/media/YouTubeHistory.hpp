@@ -16,7 +16,9 @@ public:
     bool record(const YouTubeHistoryEntry& entry);
     const YouTubeHistoryEntry* find(const std::string& id) const;
     const std::vector<YouTubeHistoryEntry>& items() const { return items_; }
+    bool readable() const { return readable_; }
 private:
     std::vector<YouTubeHistoryEntry> items_;
+    bool readable_ = false;
 };
 }

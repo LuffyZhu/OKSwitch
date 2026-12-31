@@ -1,16 +1,13 @@
 #include "okswitch/media/PlaybackHistory.hpp"
-#include <jansson.h>
-#include <sys/stat.h>
-#include <cerrno>
-#include <cstdio>
+#include "okswitch/config/JsonStore.hpp"
 #include <cmath>
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
 namespace okswitch::media {
 namespace {
-const char* path="sdmc:/switch/OKSwitch/history.json";
-const char* preferencesPath="sdmc:/switch/OKSwitch/playback-settings.json";
+const auto path=config::dataPath("history.json");
+const auto preferencesPath=config::dataPath("playback-settings.json");
 std::string string(json_t* row,const char* key){auto v=json_object_get(row,key);return json_is_string(v)?json_string_value(v):"";}
 std::string titleKey(const std::string& title){std::string key;for(unsigned char c:title)if(c>=128||std::isalnum(c))key.push_back(c<128?(char)std::tolower(c):(char)c);return key;}
 int legacyEpisodeNumber(const std::string& name){
@@ -21,34 +18,37 @@ int legacyEpisodeNumber(const std::string& name){
     for(size_t p=0;p<name.size();){if(!std::isdigit((unsigned char)name[p])){++p;continue;}size_t begin=p;while(p<name.size()&&std::isdigit((unsigned char)name[p]))++p;int value=std::atoi(name.substr(begin,p-begin).c_str());char after=p<name.size()?(char)std::toupper((unsigned char)name[p]):'\0';char before=begin>0?(char)std::toupper((unsigned char)name[begin-1]):'\0';if(value>0&&value<1000&&after!='P'&&after!='K'&&after!='F'&&!((before=='H'||before=='X')&&(value==264||value==265)))candidate=value;}
     return candidate;
 }
-bool replaceFile(const std::string& temporary,const std::string& destination){
-    if(std::rename(temporary.c_str(),destination.c_str())==0)return true;
-    const std::string backup=destination+".bak";
-    std::remove(backup.c_str());
-    const bool hadPrevious=std::rename(destination.c_str(),backup.c_str())==0;
-    if(std::rename(temporary.c_str(),destination.c_str())==0){if(hadPrevious)std::remove(backup.c_str());return true;}
-    if(hadPrevious)std::rename(backup.c_str(),destination.c_str());
-    return false;
+bool validHistory(const json_t* entries){
+    for(size_t i=0;i<json_array_size(entries);++i){
+        const auto* row=json_array_get(entries,i);
+        const auto* position=json_object_get(row,"position");
+        const auto* duration=json_object_get(row,"duration");
+        if(!json_string_length(json_object_get(row,"url"))||!json_string_length(json_object_get(row,"file_id"))
+            ||!json_is_number(position)||!json_is_number(duration)
+            ||json_number_value(position)<=0||json_number_value(duration)<0)return false;
+    }
+    return true;
 }
-bool saveHistory(const std::vector<PlaybackRecord>& records){
-    if(mkdir("sdmc:/switch",0777)!=0&&errno!=EEXIST)return false;
-    if(mkdir("sdmc:/switch/OKSwitch",0777)!=0&&errno!=EEXIST)return false;
+bool validPreferences(const json_t* entries){
+    for(size_t i=0;i<json_array_size(entries);++i){
+        const auto* row=json_array_get(entries,i);
+        if(!json_string_length(json_object_get(row,"url"))&&!json_string_length(json_object_get(row,"title")))return false;
+    }
+    return true;
+}
+bool saveHistory(const std::vector<PlaybackRecord>& records,config::BackupMode mode=config::BackupMode::Previous){
     auto root=json_array();if(!root)return false;
     for(const auto& r:records){
         auto row=json_pack("{s:s,s:s,s:s,s:s,s:s,s:s,s:s,s:i,s:i,s:f,s:f,s:i,s:i,s:i,s:I}","title",r.item.title.c_str(),"source",r.item.sourceName.c_str(),"url",r.item.detailUrl.c_str(),"poster",r.item.posterUrl.c_str(),"share",r.shareUrl.c_str(),"file_id",r.fileId.c_str(),"file_name",r.fileName.c_str(),"episode_number",r.episodeNumber,"episode_ordinal",r.episodeOrdinal,"position",r.positionSeconds,"duration",r.durationSeconds,"intro_skip",r.introSkipSeconds,"outro_skip",r.outroSkipSeconds,"volume",std::clamp(r.volumePercent,0,100),"updated_at",(json_int_t)r.updatedAt);
         if(!row||json_array_append_new(root,row)!=0){json_decref(root);return false;}
     }
-    const std::string temporary=std::string(path)+".tmp";
-    int result=json_dump_file(root,temporary.c_str(),JSON_INDENT(2)|JSON_ENSURE_ASCII);json_decref(root);
-    return result==0&&replaceFile(temporary,path);
+    const bool ok=config::saveJson(path,root,mode);
+    json_decref(root);return ok;
 }
 }
 bool PlaybackHistory::load(){
-    errno=0;json_error_t error{};auto root=json_load_file(path,0,&error);
-    records_.clear();readable_=true;
-    if(!root){readable_=errno==ENOENT;}
-    else{
-    if(!json_is_array(root)){json_decref(root);return readable_=false;}
+    auto* root=config::loadJson(path,JSON_ARRAY,validHistory);
+    records_.clear();readable_=root!=nullptr;
     for(size_t i=0;i<json_array_size(root);++i){
         auto row=json_array_get(root,i);PlaybackRecord r;
         r.item.title=string(row,"title");r.item.sourceName=string(row,"source");r.item.detailUrl=string(row,"url");r.item.posterUrl=string(row,"poster");
@@ -59,15 +59,14 @@ bool PlaybackHistory::load(){
         r.introSkipSeconds=(int)json_integer_value(json_object_get(row,"intro_skip"));r.outroSkipSeconds=(int)json_integer_value(json_object_get(row,"outro_skip"));
         auto volume=json_object_get(row,"volume");r.volumePercent=json_is_integer(volume)?std::clamp((int)json_integer_value(volume),0,100):100;
         r.updatedAt=json_integer_value(json_object_get(row,"updated_at"));
-        if(r.item.detailUrl.empty()||r.fileId.empty()||!json_is_number(position)||!json_is_number(duration)||r.positionSeconds<=0||r.durationSeconds<0){readable_=false;break;}
         records_.push_back(std::move(r));
     }
     json_decref(root);
-    if(!readable_)records_.clear();
-    else{std::stable_sort(records_.begin(),records_.end(),[](const auto& a,const auto& b){return a.updatedAt>b.updatedAt;});if(records_.size()>100)records_.resize(100);}
-    }
+    std::stable_sort(records_.begin(),records_.end(),[](const auto& a,const auto& b){return a.updatedAt>b.updatedAt;});
+    if(records_.size()>100)records_.resize(100);
     preferences_.clear();
-    json_error_t preferencesError{};auto settings=json_load_file(preferencesPath,0,&preferencesError);
+    auto* settings=config::loadJson(preferencesPath,JSON_ARRAY,validPreferences);
+    preferencesReadable_=settings!=nullptr;
     if(settings&&json_is_array(settings))for(size_t i=0;i<json_array_size(settings);++i){auto row=json_array_get(settings,i);SeriesPlaybackPreferences p;p.title=string(row,"title");p.detailUrl=string(row,"url");p.introSkipSeconds=std::max(0,(int)json_integer_value(json_object_get(row,"intro_skip")));p.outroSkipSeconds=std::max(0,(int)json_integer_value(json_object_get(row,"outro_skip")));auto volume=json_object_get(row,"volume");p.volumePercent=json_is_integer(volume)?std::clamp((int)json_integer_value(volume),0,100):100;p.updatedAt=json_integer_value(json_object_get(row,"updated_at"));if(!p.title.empty()||!p.detailUrl.empty())preferences_.push_back(std::move(p));}
     if(settings)json_decref(settings);
     std::stable_sort(preferences_.begin(),preferences_.end(),[](const auto& a,const auto& b){return a.updatedAt>b.updatedAt;});
@@ -88,7 +87,7 @@ bool PlaybackHistory::remove(const std::string& detailUrl,const std::string& sha
     const auto oldSize=next.size();
     next.erase(std::remove_if(next.begin(),next.end(),[&](const auto& r){return r.item.detailUrl==detailUrl&&r.shareUrl==shareUrl&&r.fileId==fileId;}),next.end());
     if(next.size()==oldSize)return false;
-    if(!saveHistory(next))return false;
+    if(!saveHistory(next,config::BackupMode::Current))return false;
     records_=std::move(next);return true;
 }
 bool PlaybackHistory::removeSeries(const std::string& detailUrl){
@@ -96,7 +95,7 @@ bool PlaybackHistory::removeSeries(const std::string& detailUrl){
     auto next=records_;
     const auto oldSize=next.size();
     next.erase(std::remove_if(next.begin(),next.end(),[&](const auto& r){return r.item.detailUrl==detailUrl;}),next.end());
-    if(next.size()==oldSize||!saveHistory(next))return false;
+    if(next.size()==oldSize||!saveHistory(next,config::BackupMode::Current))return false;
     records_=std::move(next);return true;
 }
 const PlaybackRecord* PlaybackHistory::find(const std::string& detailUrl,const std::string& shareUrl,const std::string& fileId) const{
@@ -128,14 +127,19 @@ const SeriesPlaybackPreferences* PlaybackHistory::findPreferences(const std::str
     return it==preferences_.end()?nullptr:&*it;
 }
 bool PlaybackHistory::recordPreferences(const SeriesPlaybackPreferences& preferences){
-    if(preferences.title.empty()&&preferences.detailUrl.empty())return false;
+    if(!preferencesReadable_||(preferences.title.empty()&&preferences.detailUrl.empty()))return false;
+    const auto* old=findPreferences(preferences.title,preferences.detailUrl);
+    if(old && old->title==preferences.title && old->detailUrl==preferences.detailUrl
+        && old->introSkipSeconds==preferences.introSkipSeconds
+        && old->outroSkipSeconds==preferences.outroSkipSeconds
+        && old->volumePercent==preferences.volumePercent)return true;
     auto next=preferences_;
     next.erase(std::remove_if(next.begin(),next.end(),[&](const auto& p){return (!preferences.title.empty()&&p.title==preferences.title)||(!preferences.detailUrl.empty()&&p.detailUrl==preferences.detailUrl);}),next.end());
     auto saved=preferences;saved.introSkipSeconds=std::max(0,saved.introSkipSeconds);saved.outroSkipSeconds=std::max(0,saved.outroSkipSeconds);saved.volumePercent=std::clamp(saved.volumePercent,0,100);next.insert(next.begin(),std::move(saved));if(next.size()>100)next.resize(100);
-    if(mkdir("sdmc:/switch",0777)!=0&&errno!=EEXIST)return false;
-    if(mkdir("sdmc:/switch/OKSwitch",0777)!=0&&errno!=EEXIST)return false;
     auto root=json_array();if(!root)return false;
     for(const auto& p:next){auto row=json_pack("{s:s,s:s,s:i,s:i,s:i,s:I}","title",p.title.c_str(),"url",p.detailUrl.c_str(),"intro_skip",p.introSkipSeconds,"outro_skip",p.outroSkipSeconds,"volume",p.volumePercent,"updated_at",(json_int_t)p.updatedAt);if(!row||json_array_append_new(root,row)!=0){json_decref(root);return false;}}
-    const std::string temporary=std::string(preferencesPath)+".tmp";int result=json_dump_file(root,temporary.c_str(),JSON_INDENT(2)|JSON_ENSURE_ASCII);json_decref(root);if(result!=0||!replaceFile(temporary,preferencesPath))return false;preferences_=std::move(next);return true;
+    const bool ok=config::saveJson(preferencesPath,root);
+    json_decref(root);if(!ok)return false;
+    preferences_=std::move(next);return true;
 }
 }

@@ -1,4 +1,5 @@
 #include "okswitch/net/OnlineUpdater.hpp"
+#include "okswitch/net/ReleaseVersion.hpp"
 
 #include <curl/curl.h>
 #include <jansson.h>
@@ -12,7 +13,7 @@
 namespace okswitch::net {
 namespace {
 constexpr const char* manifestUrl="https://raw.githubusercontent.com/LuffyZhu/OKSwitch/main/update.json";
-constexpr const char* currentVersion="1.1.9";
+constexpr const char* currentVersion=OKSWITCH_VERSION;
 struct Download { FILE* file=nullptr;OnlineUpdater* updater=nullptr;std::atomic<bool>* cancel=nullptr;std::atomic<int>* percent=nullptr; };
 size_t writeFile(char* data,size_t size,size_t count,void* context){
     auto* download=static_cast<Download*>(context);
@@ -70,7 +71,11 @@ int OnlineUpdater::run(){
         ||expected.size()!=64||bytes<1024*1024||bytes>100*1024*1024)
         return finish("更新清单内容无效");
     for(char digit:expected)if(!std::isxdigit((unsigned char)digit))return finish("更新校验值无效");
-    if(version==currentVersion)return finish("当前已是最新版（"+version+"）");
+    const auto order=compareRelease(version,currentVersion);
+    if(order==ReleaseOrder::Invalid)return finish("更新版本号无效");
+    if(order==ReleaseOrder::Current)return finish("当前已是最新版（"+version+"）");
+    if(order==ReleaseOrder::Older)
+        return finish(std::string("本机版本 ")+currentVersion+" 高于线上版本 "+version+"，已跳过下载");
     // A .nro suffix is needed because hbloader will launch this verified copy
     // to perform the replacement after the old program has exited.
     const std::string temp=installedPath_+".update.nro";
@@ -105,7 +110,7 @@ int OnlineUpdater::run(){
             if(!proxy_.empty())curl_easy_setopt(curl,CURLOPT_NOPROXY,"");
             curl_easy_setopt(curl,CURLOPT_FOLLOWLOCATION,1L);
             curl_easy_setopt(curl,CURLOPT_CAINFO,"romfs:/cacert.pem");
-            curl_easy_setopt(curl,CURLOPT_SSLVERSION,(long)(CURL_SSLVERSION_TLSv1_2|CURL_SSLVERSION_MAX_TLSv1_2));
+            curl_easy_setopt(curl,CURLOPT_SSLVERSION,static_cast<long>(CURL_SSLVERSION_TLSv1_2)|static_cast<long>(CURL_SSLVERSION_MAX_TLSv1_2));
             curl_easy_setopt(curl,CURLOPT_IPRESOLVE,CURL_IPRESOLVE_V4);
             curl_easy_setopt(curl,CURLOPT_CONNECTTIMEOUT,10L);
             curl_easy_setopt(curl,CURLOPT_TIMEOUT,600L);
